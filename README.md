@@ -107,7 +107,7 @@ still change before 0.2.0; changes are listed in
 | Vision for Qwen3.5 / 3.6 | Implemented; matches transformers (cosine 1.000000) |
 | Packed 3-bit experts | Implemented; KL 0.048 vs 4-bit, 10/10 scored tasks |
 | Several tokens per pass (parallel requests, speculative checks) | Implemented; 1.3× throughput with 4 requests |
-| Models | Qwen3.6-35B-A3B tested; Qwen3.5-397B-A17B runs in 9 GiB (0.53 tok/s, [below](#running-qwen35-397b-a17b-in-9-gib)); Qwen3.8-Flash-Next runs in 6 GiB (1.41 tok/s, [below](#running-qwen38-flash-next-in-6-gib)); Qwen3-Next-80B-A3B runs in 6 GiB (4.6 tok/s; 6.3 with packed 3-bit experts, [below](#running-qwen3-next-80b-a3b-in-6-gib)); Cogito-V2, OLMoE-1B-7B variants build |
+| Models | Qwen3.6-35B-A3B tested; Qwen3.5-397B-A17B runs in 9 GiB (0.53 tok/s, [below](#running-qwen35-397b-a17b-in-9-gib)); Qwen3.8-Flash-Next runs in 6 GiB (1.41 tok/s; 1.55 with packed 3-bit experts, [below](#running-qwen38-flash-next-in-6-gib)); Qwen3-Next-80B-A3B runs in 6 GiB (4.6 tok/s; 6.3 with packed 3-bit experts, [below](#running-qwen3-next-80b-a3b-in-6-gib)); Cogito-V2, OLMoE-1B-7B variants build |
 | Router policy, per-expert precision | Planned |
 
 The full table, how each part was tested, and the last test run are in
@@ -434,7 +434,7 @@ Qwen3.8-Flash-Next: [`docs/design-notes.md`](docs/design-notes.md).
 ### Running Qwen3.8-Flash-Next in 6 GiB
 
 <details>
-<summary><b>Qwen3.8-Flash-Next</b>: 6B active of 125B, 103 GiB on disk, runs in 6 GiB from an external SSD: <b>1.41 tok/s</b>, prompts at <b>22 tok/s</b> (first real run, 2026-11-07)</summary>
+<summary><b>Qwen3.8-Flash-Next</b>: 6B active of 125B, 103 GiB on disk, runs in 6 GiB from an external SSD: <b>1.41 tok/s</b>, prompts at <b>22 tok/s</b> (first run); now <b>1.55 tok/s</b> and <b>34.5 tok/s</b> with packed 3-bit experts, layer-major prefill and the cross-layer guess (2026-11-07)</summary>
 
 <br>
 
@@ -550,10 +550,37 @@ previous-token guess (+34%), same tokens. The first run's 1.41 tok/s
 was on a quieter host; this table's runs are comparable to each other
 only.
 
-**Next:** packed 3-bit experts on the real model (built and tested on
-the tiny model: 2.34 MiB per expert, 56.3 GiB in all;
-`tools/model_layer/qwen3_8_flash_next/README.md`), images, and MTP
-speculative decoding.
+**Packed 3-bit experts.** Requantized from the 4-bit experts one
+layer at a time (`tools/model_layer/qwen3_8_flash_next/README.md`;
+38 min on the external SSD): 2.34 MiB per expert instead of 2.93,
+56.25 GiB in `root-3bit/`, 20% smaller rather than the 35B's 22%
+because the group-32 scales and biases don't shrink. The n-gram table
+is hard-linked into `root-3bit/`, so it costs no space.
+
+*Setup: standard, except: external SSD, 6 GiB cap, no checkpoints,
+layer-major prefill, cross-layer guess with 4 read ahead, the
+983-token prompt, 48 tokens, one run each, 4-bit and 3-bit back to
+back, 2026-11-07, main at `1d364ea`.*
+
+| Experts | Hot tier | Prompt speed | tok/s | Peak memory |
+| --- | --- | --- | --- | --- |
+| 4-bit | 593 experts, 1.70 GiB | 30.4 tok/s (32.3 s) | 1.25 | 5.96 GiB |
+| **Packed 3-bit** | 762 experts, 1.74 GiB | **34.5 tok/s (28.5 s)** | **1.55 (+23%)** | 5.96 GiB |
+
+Quality against 4-bit (`tools/chat` `quality`, the same 4 forced
+texts and 6 scored tasks as the Qwen3-Next check, 6 GiB cap):
+
+| | 4-bit | Packed 3-bit |
+| --- | --- | --- |
+| Scored tasks | 6/6 | 6/6 |
+| Perplexity on the forced texts | 2.70 | 2.66 |
+| KL vs 4-bit / same top token | — | 0.025 / 94% |
+
+Half the KL of the 35B's and Qwen3-Next's 3-bit (0.048). The gain is
+smaller than Qwen3-Next's (+71%): fewer bytes are saved per expert and
+the tier grows by 29%, not 37%.
+
+**Next:** images and MTP speculative decoding.
 
 </details>
 
@@ -732,8 +759,8 @@ empty think block for it).
   computes layer L.
 - **Qwen3.8-Flash-Next**: runs ([above](#running-qwen38-flash-next-in-6-gib));
   layer-major prefill (2.7× faster on a 1,908-token prompt) and the
-  cross-layer guess (+34% decode) landed; next are images, packed
-  3-bit experts on the real model and MTP speculative decoding
+  cross-layer guess (+34% decode) and packed 3-bit experts (+23%,
+  KL 0.025) landed; next are images and MTP speculative decoding
   ([notes](docs/design-notes.md#qwen38-flash-next)).
 - **Router policy and per-expert precision**: per expert, 4-bit, 3-bit
   or skip, chosen at run time.
