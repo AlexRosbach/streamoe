@@ -38,8 +38,10 @@ argmax margins.
 
 Optional: 20% fewer expert bytes to read and hold (the 4-bit group-32
 scales and biases stay the same size, so the saving is smaller than
-the 35B-A3B's 22%). Not yet run on the real model: checked on the tiny
-model only (below). `tools/requant_experts.py` writes 3-bit codes in
+the 35B-A3B's 22%). Run on the real model on 2026-11-07: 38 min on the external SSD (the
+first layer 188 s, then ~37 s a layer), 56.25 GiB out, quality and
+speed in the README's Flash-Next section. Also checked on the tiny
+model (below). `tools/requant_experts.py` writes 3-bit codes in
 the 4-bit layout, `tools/pack_experts.py` packs them 8 per 3 bytes;
 both read the shapes (hidden 2560, moe_intermediate 640, group 32) and
 the padded stride from the source's `packed_experts/layout.json`
