@@ -82,6 +82,11 @@ profiles/
 *.csv
 # Routing profiles for hot-tier seeding (RsCtx::save_routing_profile)
 *.prof
+# Disk-read profiles (chat --save-disk-profile) and warm-tier copies of
+# experts on the internal disk (tools/warm_experts.py)
+*.mfhp
+warm_experts/
+models-fast/
 # Routing traces (STREAMMOE_ROUTING_TRACE) and their replays
 # (tools/sim_expert_cache.py), NumPy reference outputs
 # (tools/olmoe_ref.py), harness results
