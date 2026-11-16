@@ -32,6 +32,14 @@
 //! re-executes this process with the other value, so the old model's
 //! memory is released before the new one opens and the cap holds.
 //!
+//! `--fast-dir DIR` reads experts from a second, faster disk too: the
+//! engine's fast dir for this precision is `DIR/root` or
+//! `DIR/root-3bit`, holding whole layer files and/or a warm tier of
+//! single experts (`tools/warm_experts.py`). `--save-disk-profile FILE`
+//! writes which experts were read from disk after every turn, added to
+//! what FILE already holds; `tools/warm_experts.py plan` ranks experts
+//! by it.
+//!
 //! Prefill while typing (on by default with `--max-chats 1`;
 //! `--no-prefill-while-typing` turns it off) prefills the message while
 //! it is being typed (the page posts drafts to `/draft`): see `draft.rs`.
@@ -243,6 +251,19 @@ struct Chat {
     spec: Option<spec::SpecOpts>,
     /// Prefill while typing (`draft.rs`).
     draft: draft::Draft,
+    /// `--save-disk-profile`: the file, and the counts it held at
+    /// open (this run's counts are added to them).
+    disk_profile: Option<(PathBuf, Vec<u32>)>,
+}
+
+/// Header of the engine's profile files: magic, layers, experts.
+const PROFILE_MAGIC: &[u8; 4] = b"MFHP";
+
+/// Counts in a profile file, if it exists with `n` of them.
+fn read_profile(path: &std::path::Path, n: usize) -> Option<Vec<u32>> {
+    let b = std::fs::read(path).ok()?;
+    (b.len() == 12 + 4 * n && &b[..4] == PROFILE_MAGIC)
+        .then(|| b[12..].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect())
 }
 
 /// A user turn from its prefill to its `done` event: what decoding it
@@ -559,6 +580,25 @@ impl Chat {
         Some(tok)
     }
 
+    /// `--save-disk-profile`: write the base counts plus this run's
+    /// (same format as `Ctx::save_disk_read_profile`), via a temp file
+    /// so a reader never sees half of it.
+    fn save_disk_profile(&self) {
+        let Some((path, base)) = &self.disk_profile else { return };
+        let tmp = path.with_extension("tmp");
+        let r = self.ctx.save_disk_read_profile(&tmp).map_err(|e| e.to_string()).and_then(|()| {
+            let mut b = std::fs::read(&tmp).map_err(|e| e.to_string())?;
+            for (c, add) in b[12..].chunks_exact_mut(4).zip(base) {
+                let v = u32::from_le_bytes((&*c).try_into().unwrap()).saturating_add(*add);
+                c.copy_from_slice(&v.to_le_bytes());
+            }
+            std::fs::write(&tmp, b).and_then(|()| std::fs::rename(&tmp, path)).map_err(|e| e.to_string())
+        });
+        if let Err(e) = r {
+            eprintln!("[chat] --save-disk-profile {}: {e}", path.display());
+        }
+    }
+
     /// A decode step failed: reset the turn's conversation and tell its
     /// client.
     fn abort(&mut self, mut t: Turn, e: String) {
@@ -629,6 +669,10 @@ impl Chat {
             "image_tokens": t.n_image,
             "turn_cpu_pct": (cpu_secs() - t.cpu0) / t.t_turn.elapsed().as_secs_f64() * 100.0,
             "disk_mib_per_tok": disk,
+            // Share of this turn's expert disk bytes the fast dir served.
+            "fast_share": (st.disk_bytes > st_pre.disk_bytes).then(|| {
+                (st.fast_dir_bytes - st_pre.fast_dir_bytes) as f64 / (st.disk_bytes - st_pre.disk_bytes) as f64
+            }),
             "hot": hot,
             "memory": self.memory(k),
         });
@@ -644,6 +688,7 @@ impl Chat {
             done["spec"] = spec::stats(s);
         }
         eprintln!("[chat] {done}");
+        self.save_disk_profile();
         if !t.gone {
             let _ = write!(t.out, "event: done\ndata: {done}\n\n").and_then(|_| t.out.flush());
         }
@@ -833,6 +878,21 @@ fn main() {
         eprintln!("[chat] --precision {precision}: {} not found", root.display());
         std::process::exit(2);
     }
+    // `--fast-dir`: the copy for this precision, mirroring the model's
+    // layout (`DIR/root-3bit` holds the 3-bit experts' copies).
+    // No copy for this precision (the page switched to the other one):
+    // everything from the model's disk.
+    let fast_dir = arg(&args, "--fast-dir")
+        .map(|d| PathBuf::from(d).join(root.file_name().expect("root dir name")))
+        .filter(|d| {
+            let ok = d.is_dir();
+            if !ok {
+                eprintln!("[chat] --fast-dir: {} not found, reading every expert from {}",
+                          d.display(), root.display());
+            }
+            ok
+        });
+    cfg.fast_experts_dir = fast_dir.clone();
     // Vision: open the encoder first so its buffers go into the plan.
     let vision_px: usize = arg(&args, "--vision-max-pixels").map_or(640 * 640, |v| v.parse().unwrap());
     let vision_threads: usize = arg(&args, "--vision-threads").map_or(4, |v| v.parse().unwrap());
@@ -899,6 +959,8 @@ fn main() {
         "max_chats": max_chats,
         "spec": spec_opts.map(|o| json!({"min_match": o.guard.min_match})),
         "prefill_while_typing": typing,
+        "fast_dir": fast_dir.as_ref().map(|d| d.display().to_string()),
+        "warm_experts": ctx.warm_experts(),
         "open_secs": t.elapsed().as_secs_f64(),
         "vision": vision.as_ref().map(|v| json!({
             "max_pixels": v.max_pixels(),
@@ -925,7 +987,16 @@ fn main() {
         info,
         spec: spec_opts,
         draft: draft::Draft::new(typing, draft_chunk),
+        disk_profile: None,
     };
+    if let Some(p) = arg(&args, "--save-disk-profile") {
+        let p = PathBuf::from(p);
+        let n = chat.ctx.disk_read_counts().len();
+        let base = read_profile(&p, n).unwrap_or_else(|| vec![0; n]);
+        eprintln!("[chat] disk profile {}: adding to {} earlier reads", p.display(),
+                  base.iter().map(|&c| c as u64).sum::<u64>());
+        chat.disk_profile = Some((p, base));
+    }
     let _ = chat.im_start;
     eprintln!("[chat] {} — open in {:.1} s, footprint {}", chat.info, chat.info["open_secs"],
               chat.memory(0));
