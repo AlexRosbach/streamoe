@@ -127,6 +127,13 @@ pub enum ExpertIoError {
     )]
     FastCopyMismatch { layer: usize, fast: u64, primary: u64 },
     #[error(
+        "layer {layer} file is missing from {dir} and not fully in the fast dir \
+         (is the external disk plugged in?)"
+    )]
+    PrimaryMissing { layer: usize, dir: PathBuf },
+    #[error("{0}")]
+    Warm(#[from] super::warm_tier::WarmTierError),
+    #[error(
         "layer {layer} holds {bits}-bit experts but layer {first_layer} holds \
          {first_bits}-bit ones (mixed experts directory?)"
     )]
@@ -221,6 +228,16 @@ pub struct ExpertFiles {
     /// Per layer: `true` if the file was opened from the fast dir
     /// ([`Self::open_range_tiered`]).
     fast: Vec<bool>,
+    /// Single experts copied to the fast dir ([`super::warm_tier`]);
+    /// looked up before the layer files on every disk read.
+    warm: Option<super::warm_tier::WarmTier>,
+    /// Limits for warm-tier reads: the fast disk gets its own queue,
+    /// so its reads do not wait behind the primary disk's.
+    warm_limits: IoLimits,
+    /// Disk reads per expert (`layer * num_experts + expert`), every
+    /// kind but seeding — the source for
+    /// [`Self::disk_read_counts`] profiles that pick the warm set.
+    disk_reads: Vec<AtomicU32>,
 }
 
 /// Layout of a layer file `len` bytes long: the one whose
@@ -346,6 +363,8 @@ impl ExpertFiles {
         let mut layout: Option<(usize, ExpertLayout)> = None;
         let declared = declared_stride(&subdir);
         let mut expert_stride: Option<u64> = None;
+        // Primary layer file lengths, for the warm tier's staleness check.
+        let mut primary_bytes: Vec<Option<u64>> = vec![None; v.num_layers];
         for i in 0..v.num_layers {
             if !range.contains(&i) {
                 layers.push(None);
@@ -353,6 +372,7 @@ impl ExpertFiles {
             }
             let name = format!("layer_{i:02}.bin");
             let mut path = subdir.join(&name);
+            primary_bytes[i] = std::fs::metadata(&path).ok().map(|m| m.len());
             if let Some(fast_path) = fast_subdir.as_ref().map(|d| d.join(&name)) {
                 if let Ok(fm) = std::fs::metadata(&fast_path) {
                     if let Ok(pm) = std::fs::metadata(&path) {
@@ -417,12 +437,37 @@ impl ExpertFiles {
         }
         let mmap_buffers = (0..v.num_layers).map(|_| None).collect();
         let mmap_buf_ids = (0..v.num_layers).map(|_| None).collect();
-        let layout = layout.map_or(ExpertLayout::Q4, |(_, l)| l);
+        // The warm tier serves single experts by pread, so only the
+        // pread path (no mmaps) uses it. Its expert size decides the
+        // layout when no layer file is on disk at all.
+        let warm = match fast_dir {
+            Some(d) if !mmap => {
+                let es = layout.map(|(_, l)| l.expert_size());
+                super::warm_tier::WarmTier::open(d, v.num_layers, v.num_experts, es, &primary_bytes, nocache)?
+            }
+            _ => None,
+        };
+        let layout = match (layout, &warm) {
+            (Some((_, l)), _) => l,
+            (None, Some(w)) => ExpertLayout::from_expert_size(w.expert_size() as u64).unwrap_or(ExpertLayout::Q4),
+            (None, None) => ExpertLayout::Q4,
+        };
+        // With a fast dir, a missing layer file means a disk is not
+        // there, not a model without that layer: fail now, not at the
+        // first read.
+        if fast_dir.is_some() {
+            for i in range.clone() {
+                if layers[i].is_none() && !warm.as_ref().is_some_and(|w| w.covers_layer(i)) {
+                    return Err(ExpertIoError::PrimaryMissing { layer: i, dir: subdir.clone() });
+                }
+            }
+        }
         eprintln!(
-            "[experts] {} layer(s) opened ({} from the fast dir), {}-bit, {} mmap'd{} \
-             (Metal buffers built on first batched call)",
+            "[experts] {} layer(s) opened ({} from the fast dir), {} warm expert(s), {}-bit, \
+             {} mmap'd{} (Metal buffers built on first batched call)",
             layers.iter().filter(|f| f.is_some()).count(),
             fast.iter().filter(|&&f| f).count(),
+            warm.as_ref().map_or(0, |w| w.len()),
             layout.bits,
             mmap_layers.iter().filter(|m| m.is_some()).count(),
             if nocache { ", F_NOCACHE" } else { "" }
@@ -442,6 +487,9 @@ impl ExpertFiles {
             counters: IoCounters::new(v.num_layers),
             limits: IoLimits::default(),
             fast,
+            warm,
+            warm_limits: IoLimits::default(),
+            disk_reads: (0..v.num_layers * v.num_experts).map(|_| AtomicU32::new(0)).collect(),
         })
     }
 
@@ -644,27 +692,32 @@ impl ExpertFiles {
         out: &mut [u8],
     ) -> Result<(), ExpertIoError> {
         self.read_expert_checks(layer_idx, expert_idx, out)?;
-        let Some(file) = self.layers[layer_idx].as_ref() else {
-            return Err(ExpertIoError::LayerFileMissing { layer: layer_idx });
-        };
-        let off = (expert_idx as u64) * (self.expert_stride as u64);
-        let permit = self.limits.admit(self.expert_size as u64);
-        let tr0 = super::io_trace::now();
-        let n = file.read_at(out, off).map_err(|e| ExpertIoError::Io {
-            layer: layer_idx,
-            source: e,
-        })?;
-        drop(permit);
-        super::io_trace::read(tr0, kind, layer_idx, 1, n);
-        if n != self.expert_size {
-            return Err(ExpertIoError::ShortRead {
+        if let Some(off) = self.warm_offset(layer_idx, expert_idx) {
+            self.read_warm(kind, layer_idx, expert_idx, off, out)?;
+        } else {
+            let Some(file) = self.layers[layer_idx].as_ref() else {
+                return Err(ExpertIoError::LayerFileMissing { layer: layer_idx });
+            };
+            let off = (expert_idx as u64) * (self.expert_stride as u64);
+            let permit = self.limits.admit(self.expert_size as u64);
+            let tr0 = super::io_trace::now();
+            let n = file.read_at(out, off).map_err(|e| ExpertIoError::Io {
                 layer: layer_idx,
-                expert: expert_idx,
-                expected: self.expert_size,
-                actual: n,
-            });
+                source: e,
+            })?;
+            drop(permit);
+            super::io_trace::read(tr0, kind, layer_idx, 1, n);
+            if n != self.expert_size {
+                return Err(ExpertIoError::ShortRead {
+                    layer: layer_idx,
+                    expert: expert_idx,
+                    expected: self.expert_size,
+                    actual: n,
+                });
+            }
+            self.counters.record_read(kind, layer_idx, 1, n as u64, self.fast[layer_idx]);
+            self.count_disk(kind, layer_idx, expert_idx, 1);
         }
-        self.counters.record_read(kind, layer_idx, 1, n as u64, self.fast[layer_idx]);
         if let Some(hot) = &self.hot {
             hot.offer(layer_idx, expert_idx, out);
         }
@@ -700,34 +753,7 @@ impl ExpertFiles {
             }
             return Ok(());
         }
-        let Some(file) = self.layers[layer_idx].as_ref() else {
-            return Err(ExpertIoError::LayerFileMissing { layer: layer_idx });
-        };
-        let off = (first as u64) * (es as u64);
-        let permit = self.limits.admit(out.len() as u64);
-        let tr0 = super::io_trace::now();
-        let mut done = 0usize;
-        while done < out.len() {
-            let got = file
-                .read_at(&mut out[done..], off + done as u64)
-                .map_err(|e| ExpertIoError::Io {
-                    layer: layer_idx,
-                    source: e,
-                })?;
-            if got == 0 {
-                return Err(ExpertIoError::ShortRead {
-                    layer: layer_idx,
-                    expert: first + done / es,
-                    expected: out.len(),
-                    actual: done,
-                });
-            }
-            done += got;
-        }
-        drop(permit);
-        super::io_trace::read(tr0, kind, layer_idx, n, out.len());
-        self.counters
-            .record_read(kind, layer_idx, n as u64, out.len() as u64, self.fast[layer_idx]);
+        self.read_mixed(kind, layer_idx, first, n, out)?;
         if let Some(hot) = &self.hot {
             for (i, blob) in out.chunks_exact(es).enumerate() {
                 hot.offer(layer_idx, first + i, blob);
@@ -759,6 +785,51 @@ impl ExpertFiles {
             });
         }
         self.read_expert_checks(layer_idx, first + n - 1, &out[..es])?;
+        self.read_mixed(kind, layer_idx, first, n, out)
+    }
+
+    /// Experts `first..first + n` of `layer_idx` into `out`, expert
+    /// `first + i` at `i * expert_stride` (`out` is `n *
+    /// expert_stride` bytes). Warm experts are read from the warm tier
+    /// one by one; each run of the others is one contiguous read of the
+    /// layer file. No hot-tier offers.
+    fn read_mixed(
+        &self,
+        kind: ReadKind,
+        layer_idx: usize,
+        first: usize,
+        n: usize,
+        out: &mut [u8],
+    ) -> Result<(), ExpertIoError> {
+        let (es, st) = (self.expert_size, self.expert_stride);
+        let mut i = 0;
+        while i < n {
+            if let Some(off) = self.warm_offset(layer_idx, first + i) {
+                self.read_warm(kind, layer_idx, first + i, off, &mut out[i * st..i * st + es])?;
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < n && self.warm_offset(layer_idx, first + j).is_none() {
+                j += 1;
+            }
+            self.read_primary(kind, layer_idx, first + i, j - i, &mut out[i * st..j * st])?;
+            i = j;
+        }
+        Ok(())
+    }
+
+    /// Experts `first..first + n` of `layer_idx` as one contiguous
+    /// range of the layer file (`out` is `n * expert_stride` bytes).
+    fn read_primary(
+        &self,
+        kind: ReadKind,
+        layer_idx: usize,
+        first: usize,
+        n: usize,
+        out: &mut [u8],
+    ) -> Result<(), ExpertIoError> {
+        let st = self.expert_stride;
         let Some(file) = self.layers[layer_idx].as_ref() else {
             return Err(ExpertIoError::LayerFileMissing { layer: layer_idx });
         };
@@ -787,7 +858,59 @@ impl ExpertFiles {
         super::io_trace::read(tr0, kind, layer_idx, n, out.len());
         self.counters
             .record_read(kind, layer_idx, n as u64, out.len() as u64, self.fast[layer_idx]);
+        self.count_disk(kind, layer_idx, first, n);
         Ok(())
+    }
+
+    /// Warm-tier offset of `(layer_idx, expert_idx)`, if it is warm.
+    #[inline]
+    fn warm_offset(&self, layer_idx: usize, expert_idx: usize) -> Option<u64> {
+        self.warm.as_ref()?.offset(layer_idx, expert_idx)
+    }
+
+    /// Read one warm expert (`out` is `expert_size` bytes) at its slot
+    /// offset `off`, behind the warm tier's own limits. Counted as a
+    /// fast-dir read.
+    fn read_warm(
+        &self,
+        kind: ReadKind,
+        layer_idx: usize,
+        expert_idx: usize,
+        off: u64,
+        out: &mut [u8],
+    ) -> Result<(), ExpertIoError> {
+        let warm = self.warm.as_ref().expect("warm offset without a warm tier");
+        let permit = self.warm_limits.admit(out.len() as u64);
+        let tr0 = super::io_trace::now();
+        let n = warm.read_at(out, off).map_err(|e| ExpertIoError::Io {
+            layer: layer_idx,
+            source: e,
+        })?;
+        drop(permit);
+        super::io_trace::read(tr0, kind, layer_idx, 1, n);
+        if n != self.expert_size {
+            return Err(ExpertIoError::ShortRead {
+                layer: layer_idx,
+                expert: expert_idx,
+                expected: self.expert_size,
+                actual: n,
+            });
+        }
+        self.counters.record_read(kind, layer_idx, 1, n as u64, true);
+        self.count_disk(kind, layer_idx, expert_idx, 1);
+        Ok(())
+    }
+
+    /// Count disk reads of experts `first..first + n` for the
+    /// disk-read profile (seeding is not demand, so not counted).
+    fn count_disk(&self, kind: ReadKind, layer_idx: usize, first: usize, n: usize) {
+        if kind == ReadKind::Seed {
+            return;
+        }
+        let base = layer_idx * VARIANT.num_experts;
+        for c in &self.disk_reads[base + first..base + first + n] {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Prefill staging for one layer (plan phase 6): put every expert
@@ -991,9 +1114,23 @@ impl ExpertFiles {
         self.counters.snapshot(self.hot.as_ref().map(|h| h.stats()))
     }
 
-    /// Bound every subsequent disk read by `limits` (plan §3 rule 6).
-    pub fn set_io_limits(&mut self, limits: IoLimits) {
+    /// Bound every subsequent disk read by `limits` (plan §3 rule 6);
+    /// warm-tier reads get `warm_limits`, a separate queue on the
+    /// other disk.
+    pub fn set_io_limits(&mut self, limits: IoLimits, warm_limits: IoLimits) {
         self.limits = limits;
+        self.warm_limits = warm_limits;
+    }
+
+    /// Disk reads per expert since open, `layer * num_experts +
+    /// expert` (seeding excluded; warm-tier reads included).
+    pub fn disk_read_counts(&self) -> Vec<u32> {
+        self.disk_reads.iter().map(|c| c.load(Ordering::Relaxed)).collect()
+    }
+
+    /// Experts served from the warm tier, if one is attached.
+    pub fn warm_experts(&self) -> usize {
+        self.warm.as_ref().map_or(0, |w| w.len())
     }
 
     /// The telemetry store, for the forward paths to record into.
@@ -1045,12 +1182,14 @@ impl ExpertFiles {
         self.fast.get(layer_idx).copied().unwrap_or(false)
     }
 
-    /// `true` iff the file for `layer_idx` opened successfully.
+    /// `true` iff the file for `layer_idx` opened successfully, or the
+    /// warm tier holds all of its experts.
     pub fn has_layer(&self, layer_idx: usize) -> bool {
         self.layers
             .get(layer_idx)
             .map(Option::is_some)
             .unwrap_or(false)
+            || self.warm.as_ref().is_some_and(|w| w.covers_layer(layer_idx))
     }
 }
 
@@ -1169,6 +1308,101 @@ mod tests {
             .err()
             .expect("must fail");
         assert!(matches!(err, ExpertIoError::FastCopyMismatch { layer: 0, .. }), "{err}");
+        let _ = std::fs::remove_dir_all(primary.parent().unwrap());
+    }
+
+    /// Layer file whose expert `e` is filled with byte `e + 1`.
+    fn patterned_layer(dir: &Path, layer: usize, experts: usize) {
+        use std::io::Write;
+        let es = VARIANT.expert_size_4bit();
+        let path = dir.join("packed_experts").join(format!("layer_{layer:02}.bin"));
+        let mut f = File::create(path).unwrap();
+        for e in 0..VARIANT.num_experts {
+            let b = if e < experts { e as u8 + 1 } else { 0 };
+            f.write_all(&vec![b; es]).unwrap();
+        }
+    }
+
+    /// Warm tier holding `slots`, expert `(l, e)` filled with `0xF0 | e`
+    /// so a warm read is told apart from a primary one. Over 16 slots
+    /// the data file is sparse (zeros) to keep the test small.
+    fn warm_tier(fast: &Path, slots: &[[u32; 2]], layer_bytes: Vec<Option<u64>>) {
+        use super::super::warm_tier::*;
+        use std::io::Write;
+        let es = VARIANT.expert_size_4bit();
+        let dir = fast.join(WARM_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        let idx = WarmIndex {
+            version: INDEX_VERSION,
+            num_layers: VARIANT.num_layers,
+            num_experts: VARIANT.num_experts,
+            expert_size: es,
+            slot_stride: es,
+            layer_bytes,
+            slots: slots.to_vec(),
+        };
+        std::fs::write(dir.join(INDEX_FILE), serde_json::to_vec(&idx).unwrap()).unwrap();
+        let mut f = File::create(dir.join(DATA_FILE)).unwrap();
+        if slots.len() > 16 {
+            f.set_len((slots.len() * es) as u64).unwrap();
+            return;
+        }
+        for &[_, e] in slots {
+            f.write_all(&vec![0xF0 | e as u8; es]).unwrap();
+        }
+    }
+
+    /// A run read mixes warm and primary experts: warm slots come from
+    /// the warm file, the rest from the layer file, each counted once.
+    #[test]
+    #[cfg(not(feature = "model-qwen3-8-flash-next-tiny"))] // assumes >= 8 experts
+    fn warm_tier_serves_its_experts_in_runs_and_singles() {
+        let v = VARIANT;
+        let es = v.expert_size_4bit();
+        let (primary, fast) = scratch_dirs("warm");
+        patterned_layer(&primary, 0, 8);
+        let mut lb = vec![None; v.num_layers];
+        lb[0] = Some((v.num_experts * es) as u64);
+        warm_tier(&fast, &[[0, 2], [0, 5]], lb);
+        let ef = ExpertFiles::open_range_tiered(&primary, Some(&fast), false, false, 0..1).unwrap();
+        assert_eq!(ef.warm_experts(), 2);
+        let mut run = vec![0u8; 8 * es];
+        ef.read_run_disk(ReadKind::Prefill, 0, 0, 8, &mut run).unwrap();
+        for e in 0..8 {
+            let want = if e == 2 || e == 5 { 0xF0 | e as u8 } else { e as u8 + 1 };
+            assert!(run[e * es..(e + 1) * es].iter().all(|&b| b == want), "expert {e}");
+        }
+        let mut one = vec![0u8; es];
+        ef.read_expert_disk(0, 5, &mut one).unwrap();
+        assert!(one.iter().all(|&b| b == 0xF5));
+        ef.read_expert_disk(0, 6, &mut one).unwrap();
+        assert!(one.iter().all(|&b| b == 7));
+        let st = ef.io_stats();
+        assert_eq!(st.fast_dir_bytes, 3 * es as u64);
+        assert_eq!(st.disk_bytes, 10 * es as u64);
+        let c = ef.disk_read_counts();
+        assert_eq!((c[0], c[5], c[6], c[7]), (1, 2, 2, 1));
+        let _ = std::fs::remove_dir_all(primary.parent().unwrap());
+    }
+
+    /// With a fast dir, a missing layer file fails `open` unless the
+    /// warm tier holds every expert of that layer.
+    #[test]
+    fn missing_primary_needs_a_full_warm_layer() {
+        let v = VARIANT;
+        let (primary, fast) = scratch_dirs("unplugged");
+        let err = ExpertFiles::open_range_tiered(&primary, Some(&fast), false, false, 0..1)
+            .err()
+            .expect("must fail");
+        assert!(matches!(err, ExpertIoError::PrimaryMissing { layer: 0, .. }), "{err}");
+        let all: Vec<[u32; 2]> = (0..v.num_experts as u32).map(|e| [0, e]).collect();
+        warm_tier(&fast, &all, vec![None; v.num_layers]);
+        let ef = ExpertFiles::open_range_tiered(&primary, Some(&fast), false, false, 0..1).unwrap();
+        assert!(ef.has_layer(0));
+        let mut one = vec![0u8; v.expert_size_4bit()];
+        one.fill(1);
+        ef.read_expert_disk(0, 1, &mut one).unwrap();
+        assert!(one.iter().all(|&b| b == 0));
         let _ = std::fs::remove_dir_all(primary.parent().unwrap());
     }
 

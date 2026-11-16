@@ -1038,15 +1038,18 @@ impl RsCtx<MetalBackend> {
             layer_range.clone(),
         )
         .map_err(|e| match e {
-            ExpertIoError::FastCopyMismatch { .. } => RsError::InvalidConfig {
+            ExpertIoError::FastCopyMismatch { .. }
+            | ExpertIoError::PrimaryMissing { .. }
+            | ExpertIoError::Warm(_) => RsError::InvalidConfig {
                 detail: e.to_string(),
             },
             _ => RsError::InitFailed,
         })?;
-        experts.set_io_limits(io::io_limit::IoLimits::new(
-            config.io_queue_depth,
-            config.io_bytes_per_sec,
-        ));
+        // The warm tier's disk gets the same limits as a queue of its own.
+        experts.set_io_limits(
+            io::io_limit::IoLimits::new(config.io_queue_depth, config.io_bytes_per_sec),
+            io::io_limit::IoLimits::new(config.io_queue_depth, config.io_bytes_per_sec),
+        );
         // The request pool: slot 0 (the default request) is live; the
         // others' host state is allocated now, their GPU buffers with
         // the rest of the GPU resources (at open under a cap).
@@ -1256,6 +1259,27 @@ impl RsCtx<MetalBackend> {
     pub fn save_routing_profile(&self, path: &Path) -> Result<(), RsError> {
         let v = VARIANT;
         io::hot_tier::save_profile(path, v.num_layers, v.num_experts, &self.routing_counts())
+            .map_err(|_| RsError::StateFailed)
+    }
+
+    /// Disk reads per expert since open, `layer * num_experts +
+    /// expert`: what the RAM hot tier did not catch. Seeding excluded.
+    pub fn disk_read_counts(&self) -> Vec<u32> {
+        self.experts.disk_read_counts()
+    }
+
+    /// Experts served from the warm tier of
+    /// [`OpenConfig::fast_experts_dir`] (0 without one).
+    pub fn warm_experts(&self) -> usize {
+        self.experts.warm_experts()
+    }
+
+    /// Write [`Self::disk_read_counts`] in the routing-profile format.
+    /// `tools/warm_experts.py` ranks experts by it to pick the warm
+    /// tier ([`OpenConfig::fast_experts_dir`]).
+    pub fn save_disk_read_profile(&self, path: &Path) -> Result<(), RsError> {
+        let v = VARIANT;
+        io::hot_tier::save_profile(path, v.num_layers, v.num_experts, &self.disk_read_counts())
             .map_err(|_| RsError::StateFailed)
     }
 

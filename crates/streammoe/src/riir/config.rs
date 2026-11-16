@@ -111,8 +111,14 @@ pub struct OpenConfig {
     /// directory — e.g. a copy of the hottest layers on the internal
     /// SSD — is read from there instead of `experts_dir`. Same format,
     /// per-layer granularity; costs disk, not RAM. A copy whose size
-    /// differs from the primary file fails `open`. `None` (default):
-    /// everything from `experts_dir`.
+    /// differs from the primary file fails `open`. Under a memory cap
+    /// it may also hold a warm tier, `warm_experts/` (single experts,
+    /// [`crate::riir::io::warm_tier`], built by
+    /// `tools/warm_experts.py`), looked up before the layer files. With
+    /// a fast dir set, a layer file missing from both fails `open`
+    /// (the external disk is unplugged) unless the warm tier holds all
+    /// of that layer's experts. `None` (default): everything from
+    /// `experts_dir`.
     pub fast_experts_dir: Option<std::path::PathBuf>,
     /// Contiguous layer range this context runs (plan phase 3, mode B).
     /// `None` (default) = the whole model. `Some(a..b)` loads, plans and

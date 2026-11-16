@@ -14,4 +14,5 @@ pub mod lm_head;
 pub mod mtl_weight_buf;
 pub mod prefetch;
 pub mod routing_trace;
+pub mod warm_tier;
 pub mod weight_file;
