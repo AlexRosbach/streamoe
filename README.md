@@ -115,6 +115,67 @@ The full table, how each part was tested, and the last test run are in
 [`docs/known-issues.md`](docs/known-issues.md). Run
 `scripts/check_test_host.sh` before any tests.
 
+## Try it yourself
+
+A local chat page with Qwen3.6-35B-A3B, from a fresh clone. You need:
+
+- a Mac with Apple Silicon (16 GB of RAM is plenty; the model runs in
+  3–6 GiB);
+- about 40 GiB of free disk (the download plus the converted copy;
+  the download can be deleted afterwards);
+- [Rust](https://rustup.rs) 1.89 or newer, Python 3 with NumPy, and
+  the Hugging Face CLI (`hf`).
+
+```bash
+git clone https://github.com/transybao1393/streamoe && cd streamoe
+pip3 install numpy "huggingface_hub[cli]"
+scripts/check_test_host.sh               # CPU, RAM, free memory, disk
+
+# 1. Download (19 GiB) and convert (~20 s, under 0.3 GiB of RAM)
+M=~/models/qwen3-6-35b-a3b
+hf download mlx-community/Qwen3.6-35B-A3B-4bit --local-dir $M/mlx-4bit
+python3 -I scripts/extract_weights.py --model $M/mlx-4bit --output $M/artifacts
+python3 -I scripts/export_vocab.py $M/mlx-4bit/tokenizer.json $M/artifacts/vocab.bin
+python3 -I tools/gen_expert_index.py --mlx-path $M/mlx-4bit --out $M/expert_index.json
+python3 -I scripts/repack_experts.py --index $M/expert_index.json --output-dir $M/root/packed_experts
+python3 -I tools/export_vision.py --model $M/mlx-4bit --out $M/artifacts   # optional: images
+
+# 2. Chat under a 4 GiB memory cap
+cd tools/chat && cargo run --release -- --model $M --cap-gib 4 --n-ctx 8192
+# open http://127.0.0.1:8077
+```
+
+Pick a cap below the free memory `check_test_host.sh` reports, with
+about 1.5 GiB to spare: 3 GiB works, and every extra GiB goes to the
+hot tier and speed (8–14 tok/s from 3 to 6 GiB on an M3 Pro). The page
+shows tok/s, disk reads per token, CPU and memory against the cap after
+every answer; it binds to 127.0.0.1 only. Options:
+[`docs/chat-page.md`](docs/chat-page.md).
+
+Things to try:
+
+- **Speed against the cap:** restart with `--cap-gib 3`, then `6`, and
+  ask the same question.
+- **An image** (with the optional vision step): attach a photo and ask
+  about it.
+- **Packed 3-bit experts:** build them (see
+  [Setup](#running-qwen36-35b-a3b-on-a-small-mac), 13.1 GiB more disk)
+  and switch precision on the page; 11–14% faster.
+- **Several chats at once:** `--max-chats 2` (up to 4), one per browser
+  tab.
+
+The larger models stream their experts from disk, so an external SSD
+works. Download, conversion and the run command are in each model's
+section:
+
+| Model | Disk | Cap | Speed | Chat build |
+| --- | --- | --- | --- | --- |
+| [Qwen3-Next-80B-A3B](#running-qwen3-next-80b-a3b-in-6-gib) | 42 GiB (+31.5 for 3-bit) | 6 GiB | 6.3 tok/s (3-bit) | `--features qnext` |
+| [Qwen3.8-Flash-Next](#running-qwen38-flash-next-in-6-gib) | 103 GiB (+56 for 3-bit) | 6–7 GiB | 1.55 tok/s (3-bit) | `--features q38` |
+
+Speeds are from an M3 Pro (18 GB) with the model on an external USB4
+SSD; a faster disk or a bigger cap is faster.
+
 ## Models
 
 Each model opens with a click. Every fold has its own setup line, so
