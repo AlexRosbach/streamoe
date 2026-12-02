@@ -100,6 +100,22 @@ With the selected twelve-chunk window, the model retrieved three error codes pla
 
 The first request processed 72.79 input tokens/s and generated 0.89 output tokens/s at this context length. Reuse left 136 input tokens to process on the follow-up. The four-chunk long run above used a different prompt and answer, so these two long runs cannot establish which window is faster at 60K. The direct window comparison used the same 11,730-token input. Both long tests measure exact retrieval from synthetic logs. They do not measure error diagnosis on production logs.
 
+### CPU, GPU and internal SSD during a request
+
+These are device-wide measurements on the same 8 GB M2 Air with its 256 GB internal SSD, on AC power with Low Power Mode off. The twelve-chunk profile was running. The monitor sampled about once per second and excluded intervals crossing the first text event. CPU is the fraction of total capacity across eight cores from Mach host CPU ticks. GPU activity is the Apple GPU driver's `Device Utilization %`. Read bandwidth is the rate of change of `Bytes (Read)` on the physical Apple SSD's `IOBlockStorageDriver`, in decimal GB/s.
+
+| Phase | Samples | Mean system CPU | Mean GPU | Mean SSD reads | Peak sampled SSD reads |
+|---|---:|---:|---:|---:|---:|
+| Before the request | 5 | 3.7% | 1.2% | 0.006 GB/s | 0.013 GB/s |
+| Process a cold 7,230-token log | 47 | 10.5% | 91.7% | 0.415 GB/s | 1.315 GB/s |
+| Generate 160 tokens from a short prompt | 31 | 29.1% | 75.2% | 0.780 GB/s | 0.916 GB/s |
+
+Use the first request of `bench_log_chat.py --rows 400 --verify` to reproduce the log workload. First text arrived after 47.78 s and the answer was `CEDAR-47`. The output workload used the prompt `Explain how a refrigerator works in at least 250 words. Begin with the explanation.` at temperature zero with a 160-token output cap. It generated 5.18 tokens/s. During generation the model process used an average of 1.46 cores, equivalent to 18.3% of all eight cores. The engine measured 45.5 ms waiting for expert reads in 191.8 ms of forward time per token. These two workloads each ran once.
+
+For a read-only reference, four passes over the first 4 GiB of an existing local model shard used Darwin `F_NOCACHE` and 4 MiB reads. One reader reached 1.11 and 1.26 GB/s. Four concurrent readers on separate contiguous ranges reached 1.42 and 1.33 GB/s. This measures file throughput on this installation under these test conditions. Physical traffic during inference includes other processes. The GPU activity counter does not measure arithmetic throughput or memory-bandwidth saturation.
+
+In the earlier 60,703-token three-error run, the engine recorded 43.5 s of expert staging during 833.6 s of prompt processing. A sample during the separate 60,690-token run found the engine waiting for a Metal command buffer in batched full attention. For generation with a long context, the [full-attention code](../crates/streammoe/src/riir/attn/full_attn_forward.rs) routes the compressed Turbo4 cache through CPU attention. For prompt processing it expands the attended prefix into temporary buffers before GPU attention. These are separate profiling targets. The cost of the conversion alone was not measured.
+
 ## Reusing context
 
 For ordinary API chat, send the complete message history and a random, private `prompt_cache_key` for the lifetime of one conversation. The Mac app does this automatically. The single-slot engine retains one checkpoint. A changed token prefix, a different key or an intervening conversation can cause a cache miss. The server verifies exact token IDs before restoring state. A hit is reported as `usage.prompt_tokens_details.cached_tokens`. Total prompt tokens still include those cached tokens for context budgeting. Tool clients that return the adapter-issued call ID also retain their existing continuation behavior.
