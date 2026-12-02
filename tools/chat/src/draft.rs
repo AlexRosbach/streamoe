@@ -86,6 +86,9 @@ impl Chat {
     /// starts with what is prefilled; the prefill runs in
     /// [`Self::next_request`].
     pub(crate) fn draft_post(&mut self, req: &Value) -> Value {
+        if self.rendered_cache.is_some() {
+            self.reset(0);
+        }
         if !self.draft.on {
             return json!({"ok": false, "reason": "prefill while typing is off"});
         }

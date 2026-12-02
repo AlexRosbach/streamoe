@@ -232,6 +232,8 @@ impl Conv {
 }
 
 struct Chat {
+    // Only the default request can use the engine's checkpoint slot.
+    rendered_cache: Option<(String, usize)>,
     ctx: Ctx,
     tok: Tokenizer,
     n_ctx: usize,
@@ -274,7 +276,12 @@ struct Turn {
     out: TcpStream,
     logits: Vec<f32>,
     generated: Vec<i32>,
-    shown: usize, // bytes of decoded text already sent
+    stream_ids: Vec<u32>,
+    stream_prefix: String,
+    stream_index: usize,
+    stream_fallback: bool,
+    shown: usize,
+    cached_tokens: usize,
     max_tokens: usize,
     temp: f32,
     top_k: usize,
@@ -324,6 +331,7 @@ impl Chat {
         c.pending.clear();
         c.rope_delta = 0;
         if k == 0 {
+            self.rendered_cache = None;
             self.draft.clear();
         }
     }
@@ -448,13 +456,54 @@ impl Chat {
         if !c.history.is_empty() {
             head += "\n";
         }
+        if let Some(history) = req["history"].as_array() {
+            for entry in history {
+                if let (Some(role @ ("system" | "user" | "assistant")), Some(content)) =
+                    (entry["role"].as_str(), entry["content"].as_str())
+                {
+                    head += &format!("<|im_start|>{role}\n{content}<|im_end|>\n");
+                }
+            }
+        }
         head += "<|im_start|>user\n";
         let mut tail = format!("{msg}<|im_end|>\n<|im_start|>assistant\n");
         // Qwen3-Next-Instruct's template has no think block.
         tail += if cfg!(feature = "qnext") { "" } else if think { "<think>\n" } else { "<think>\n\n</think>\n\n" };
         // Qwen's chat template puts an image before the message text.
+        if let Some(prompt) = req["rendered_prompt"].as_str() {
+            if image.is_some() {
+                fail(out, "rendered prompts are text-only".into())?;
+                return Ok(None);
+            }
+            head = prompt.to_string();
+            tail.clear();
+        }
         let mut first = std::mem::take(&mut c.pending);
         first.extend(self.encode(&head));
+        let mut cached_tokens = 0;
+        // Stateless clients resend the complete template. Restore only a checkpoint
+        // belonging to this continuation whose exact evaluated token IDs match.
+        let owner = req["cache_session"].as_str().filter(|s| !s.is_empty() && s.len() <= 128);
+        let cacheable = self.convs.len() == 1 && req["rendered_prompt"].is_string()
+            && image.is_none() && owner.is_some() && self.draft.on;
+        if cacheable {
+            let prev = self.rendered_cache.take();
+            if let Some((key, pos)) = prev {
+                if Some(key.as_str()) == owner && pos < first.len() && pos > 0
+                    && self.convs[0].history.get(..pos) == Some(&first[..pos])
+                    && self.ctx.restore_to(pos as i32).is_ok()
+                {
+                    self.convs[0].history.truncate(pos);
+                    first.drain(..pos);
+                    cached_tokens = pos;
+                }
+            }
+            if cached_tokens == 0 {
+                self.reset(0);
+            }
+            // Written even on a miss so the next native page turn starts cleanly.
+            self.rendered_cache = Some((owner.unwrap().to_owned(), cached_tokens));
+        }
         let mut last = Vec::new();
         if image.is_some() {
             first.push(self.vision_start);
@@ -491,6 +540,23 @@ impl Chat {
             }
         }
         let r = match &image {
+            None if cacheable => {
+                // Leave a short suffix for logits and template changes when the
+                // assistant/tool exchange is serialized again.
+                let anchor = (first.len() + cached_tokens).saturating_sub(32) / 512 * 512;
+                let split = anchor.saturating_sub(cached_tokens);
+                let save = if split > 0 {
+                    self.eval(k, &first[..split], StageOutput::Discard)
+                } else {
+                    Ok(())
+                };
+                save.and_then(|()| {
+                    if split > 0 && self.ctx.checkpoint_pos(anchor as i32).is_ok() {
+                        self.rendered_cache = Some((owner.unwrap().to_owned(), anchor));
+                    }
+                    self.eval(k, &first[split..], StageOutput::Logits(&mut logits))
+                })
+            }
             None => {
                 first.extend(&last);
                 // Typed ahead (`--prefill-while-typing`): only the rest.
@@ -528,7 +594,12 @@ impl Chat {
             out: out.try_clone()?,
             logits,
             generated: Vec::new(),
+            stream_ids: Vec::new(),
+            stream_prefix: String::new(),
+            stream_index: 0,
+            stream_fallback: false,
             shown: 0,
+            cached_tokens,
             max_tokens,
             temp,
             top_k,
@@ -565,13 +636,25 @@ impl Chat {
             return None;
         }
         t.generated.push(tok);
-        let ids: Vec<u32> = t.generated.iter().map(|&i| i as u32).collect();
-        let full = self.tok.decode(&ids, false).unwrap_or_default();
-        // Hold back a trailing U+FFFD: a multi-byte character split
-        // across tokens decodes once its last byte arrives.
-        if full.len() > t.shown && !full.ends_with('\u{FFFD}') {
-            let piece = &full[t.shown..];
-            t.shown = full.len();
+        let mut piece = None;
+        if !t.stream_fallback {
+            match tokenizers::tokenizer::step_decode_stream(
+                &self.tok, tok as u32, false, &mut t.stream_ids, &mut t.stream_prefix, &mut t.stream_index,
+            ) {
+                Ok(text) => piece = text,
+                Err(_) => t.stream_fallback = true,
+            }
+        }
+        if t.stream_fallback {
+            let ids: Vec<_> = t.generated.iter().map(|&id| id as u32).collect();
+            if let Ok(text) = self.tok.decode(&ids, false) {
+                if !text.ends_with('\u{FFFD}') {
+                    piece = text.get(t.shown..).filter(|s| !s.is_empty()).map(str::to_owned);
+                }
+            }
+        }
+        if let Some(piece) = piece {
+            t.shown += piece.len();
             let ev = json!({"t": piece});
             if write!(t.out, "data: {ev}\n\n").and_then(|_| t.out.flush()).is_err() {
                 t.gone = true;
@@ -665,6 +748,7 @@ impl Chat {
             "decode_secs": decode_s,
             "tok_s": t.generated.len() as f64 / decode_s.max(1e-9),
             "prefill_tokens": t.n_new,
+            "cached_tokens": t.cached_tokens,
             "prefill_tok_s": t.n_new as f64 / t.prefill_s,
             "image_tokens": t.n_image,
             "turn_cpu_pct": (cpu_secs() - t.cpu0) / t.t_turn.elapsed().as_secs_f64() * 100.0,
@@ -697,6 +781,17 @@ impl Chat {
     /// One user turn, start to end, on the default request: the
     /// `--max-chats 1` server.
     fn turn(&mut self, req: &Value, out: TcpStream) {
+        if req["rendered_prompt"].is_string() && req["cache_session"].as_str().is_some_and(|s| !s.is_empty() && s.len() <= 128)
+            && self.draft.on && req["image"].is_null()
+        {
+            // An unkeyed/native turn may have a pending typing draft.
+            if self.rendered_cache.is_none() {
+                self.reset(0);
+            }
+            self.convs[0].pending.clear();
+        } else if self.rendered_cache.is_some() || req["history"].is_array() || req["rendered_prompt"].is_string() {
+            self.reset(0);
+        }
         let Some(mut t) = self.begin(0, req, out) else { return };
         t.spec = self.spec_for_turn(&t);
         while let Some(tok) = self.next_token(&mut t) {
@@ -847,6 +942,9 @@ fn main() {
         max_decode_tokens: max_chats,
         ..OpenConfig::default()
     };
+    if let Some(value) = arg(&args, "--prefill-chunk") {
+        cfg.prefill_chunk = Some(value.parse().expect("--prefill-chunk needs a positive integer"));
+    }
     // `--spec`: a verify pass is the sampled token plus three drafts.
     let spec_opts = spec::opts(&args, max_chats);
     if spec_opts.is_some() {
@@ -957,6 +1055,7 @@ fn main() {
         "precision": precision,
         "precisions": precisions,
         "max_chats": max_chats,
+        "prefill_chunk": cfg.resolved_prefill_chunk(),
         "spec": spec_opts.map(|o| json!({"min_match": o.guard.min_match})),
         "prefill_while_typing": typing,
         "fast_dir": fast_dir.as_ref().map(|d| d.display().to_string()),
@@ -971,6 +1070,7 @@ fn main() {
         })),
     });
     let mut chat = Chat {
+        rendered_cache: None,
         im_start: id("<|im_start|>"),
         im_end: id("<|im_end|>"),
         eos: id("<|endoftext|>"),
@@ -1007,8 +1107,9 @@ fn main() {
         std::thread::Builder::new().name("chat-sampler".into())
             .spawn(move || sampler(stats, cap)).unwrap();
     }
-    let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind");
-    eprintln!("[chat] ready: http://127.0.0.1:{port}");
+    let listen = arg(&args, "--listen").unwrap_or_else(|| "127.0.0.1".into());
+    let listener = TcpListener::bind((listen.as_str(), port)).expect("bind");
+    eprintln!("[chat] ready: http://{listen}:{port}");
     // The acceptor thread answers the page and /stats itself, so those
     // work while a turn runs, and hands every other request to the model
     // (this thread): one turn at a time, or with `--max-chats` > 1 the
@@ -1019,6 +1120,10 @@ fn main() {
     std::thread::Builder::new().name("chat-accept".into()).spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
+            let timeout = Some(std::time::Duration::from_secs(5));
+            if stream.set_read_timeout(timeout).is_err() || stream.set_write_timeout(timeout).is_err() {
+                continue;
+            }
             let Some((method, target, body)) = read_request(&mut stream) else { continue };
             match (method.as_str(), target.split('?').next().unwrap_or("")) {
                 ("GET", "/") => respond(&mut stream, "200 OK", "text/html; charset=utf-8", PAGE),

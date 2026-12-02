@@ -260,3 +260,27 @@ larger where prefill is slow per token, such as Qwen3.5-397B-A17B at
 instead of 20.9 / 20.8 s (−32%), with 13–14 of 26–27 prompt tokens read
 while typing; prompt 1 gained nothing, as its draft prefill was still
 running at Enter. Decode speed was unchanged (0.53–0.59 tok/s).
+## OpenAI-compatible text and tool requests
+
+The Qwen text adapter in `tools/chat/openai_adapter.py` serves
+`/v1/models` and `/v1/chat/completions` (including streaming) on
+localhost:8078. Run it with Python and Jinja2 after starting the chat
+server. Set `STREAMOE_TEMPLATE` to the checkpoint's chat template and
+`STREAMOE_CONTEXT` to the server's context length. The defaults are
+`~/models/qwen3-6-35b-a3b/mlx-4bit/chat_template.jinja` and 32768.
+`STREAMOE_ENGINE` overrides the upstream chat URL and `STREAMOE_BIND`
+overrides the bind address. The adapter has no authentication.
+
+On a single-slot server with checkpoint support enabled, a tool-result
+continuation can reuse the preceding request's checkpoint. The adapter
+recognizes the opaque tool-call IDs it issued on its most recent turn.
+The engine additionally checks the full token prefix before restoring.
+A changed prefix, a different client continuation, or an intervening
+request can cause a cold prefill. The native done event reports
+`prefill_tokens` (evaluated this turn) and `cached_tokens` (restored).
+The adapter includes both in the OpenAI prompt token total.
+
+Use `--prefill-chunk N` to compare prefill batch sizes under the same
+memory cap and with the same prompt. Check the effective setting in
+`/info`. Run `python3 tools/chat/check_rendered_cache.py` against an
+idle local engine to check warm and cold completions and session isolation.

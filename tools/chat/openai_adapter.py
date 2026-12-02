@@ -1,0 +1,293 @@
+import json
+import os
+import re
+from pathlib import Path
+from jinja2 import Environment
+import threading
+import time
+import urllib.request
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+MODEL = "qwen3.6-35b-a3b-4bit"
+ENGINE = os.environ.get("STREAMOE_ENGINE", "http://127.0.0.1:8077/chat")
+CONTEXT = int(os.environ.get("STREAMOE_CONTEXT", "32768"))
+LOCK = threading.Lock()
+# Only the most recent tool turn can still own the engine's single checkpoint.
+# Protected by LOCK. Bind continuation to an opaque ID issued to this client.
+LAST_CALLS = {}
+env = Environment()
+def template_error(message):
+    raise ValueError(message)
+env.globals["raise_exception"] = template_error
+template_path = Path(os.environ.get("STREAMOE_TEMPLATE",
+                     Path.home() / "models/qwen3-6-35b-a3b/mlx-4bit/chat_template.jinja"))
+TEMPLATE = env.from_string(template_path.read_text(encoding="utf-8"))
+CALL = re.compile(r"<tool_call>\s*<function=([\w.-]+)>\s*(.*?)\s*</function>\s*</tool_call>", re.S)
+PARAM = re.compile(r"<parameter=([\w.-]+)>\r?\n?(.*?)\r?\n?</parameter>", re.S)
+
+def decode_calls(answer, tools):
+    functions = {t["function"]["name"]: t["function"] for t in tools}
+    calls = []
+    for match in CALL.finditer(answer):
+        name, params = match.groups()
+        if name not in functions:
+            raise ValueError("Model requested an unknown function.")
+        schema = functions[name].get("parameters") or {}
+        args = {}
+        for arg in PARAM.finditer(params):
+            key, raw = arg.groups()
+            kind = schema.get("properties", {}).get(key, {}).get("type")
+            if kind == "string":
+                value = raw
+            else:
+                try:
+                    value = json.loads(raw)
+                except ValueError:
+                    if kind:
+                        raise ValueError("Model produced invalid function arguments.")
+                    value = raw
+            if key in args:
+                raise ValueError("Model produced duplicate function arguments.")
+            args[key] = value
+        if PARAM.sub("", params).strip() or not set(schema.get("required", ())).issubset(args):
+            raise ValueError("Model produced incomplete function arguments.")
+        calls.append({"id": "call_" + uuid.uuid4().hex, "type": "function",
+                      "function": {"name": name, "arguments": json.dumps(args)}})
+    content = CALL.sub("", answer).strip()
+    if "<tool_call>" in content or "</tool_call>" in content:
+        raise ValueError("Model produced an incomplete tool call.")
+    return content, calls
+
+UPSTREAM = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def parse_request(body):
+    if not isinstance(body, dict) or body.get("model") != MODEL:
+        raise ValueError(f"Select model {MODEL}.")
+    if body.get("n", 1) != 1:
+        raise ValueError("This provider supports one response.")
+    choice = body.get("tool_choice", "auto")
+    if choice not in (None, "none", "auto", "required") and not isinstance(choice, dict):
+        raise ValueError("Invalid tool_choice.")
+    tools = body.get("tools") or []
+    if not isinstance(tools, list) or not all(isinstance(t, dict) and t.get("type") == "function"
+          and isinstance(t.get("function"), dict) and isinstance(t["function"].get("name"), str)
+          for t in tools):
+        raise ValueError("Only function tools are supported.")
+    if isinstance(choice, dict):
+        if not isinstance(choice.get("function"), dict):
+            raise ValueError("Invalid named tool choice.")
+        tools = [t for t in tools if t["function"]["name"] == choice["function"].get("name")]
+    if choice == "none":
+        tools = []
+    required = choice == "required" or isinstance(choice, dict)
+    if required and not tools:
+        raise ValueError("No matching tool was supplied.")
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        raise ValueError("A messages array is required.")
+    history = []
+    for message in messages:
+        if not isinstance(message, dict):
+            raise ValueError("Invalid message.")
+        role = message.get("role")
+        if role not in ("system", "developer", "user", "assistant", "tool"):
+            raise ValueError("Unsupported message role.")
+        content = message.get("content")
+        if isinstance(content, list) and all(
+            isinstance(part, dict) and part.get("type") == "text"
+            and isinstance(part.get("text"), str) for part in content
+        ):
+            content = "\n".join(part["text"] for part in content)
+        if content is None and role == "assistant" and message.get("tool_calls"):
+            content = ""
+        if not isinstance(content, str):
+            raise ValueError("Only text content is supported.")
+        history.append({"role": "system" if role == "developer" else role, "content": content})
+        if message.get("tool_calls"):
+            if role != "assistant" or not isinstance(message["tool_calls"], list):
+                raise ValueError("Invalid tool call history.")
+            calls = []
+            for call in message["tool_calls"]:
+                try:
+                    function = call["function"]
+                    arguments = json.loads(function["arguments"])
+                    if not isinstance(arguments, dict) or not isinstance(function["name"], str):
+                        raise ValueError("Invalid function.")
+                    calls.append({"function": {"name": function["name"], "arguments": arguments}})
+                except (KeyError, TypeError, ValueError):
+                    raise ValueError("Invalid historical function call.")
+            history[-1]["tool_calls"] = calls
+    if history[-1]["role"] not in ("user", "tool"):
+        raise ValueError("The last message must be from the user or a tool.")
+    max_tokens = body.get("max_completion_tokens", body.get("max_tokens"))
+    if max_tokens is None:
+        max_tokens = 512
+    if type(max_tokens) is not int or not 1 <= max_tokens < CONTEXT:
+        raise ValueError(f"max_tokens must be between 1 and {CONTEXT-1}.")
+    request = {"max_tokens": max_tokens, "think": False}
+    if tools or any(m["role"] == "tool" or "tool_calls" in m for m in history):
+        if required:
+            instruction = "You must call one of the supplied functions to answer this turn."
+            if history[0]["role"] == "system":
+                history[0]["content"] += "\n" + instruction
+            else:
+                history.insert(0, {"role": "system", "content": instruction})
+        request["rendered_prompt"] = TEMPLATE.render(
+            messages=history, tools=tools, add_generation_prompt=True, enable_thinking=False,
+        )
+    else:
+        request.update(message=history.pop()["content"], history=history)
+    for field, maximum in (("temperature", 2), ("top_p", 1)):
+        value = body.get(field)
+        if value is not None:
+            if type(value) not in (int, float) or not 0 <= value <= maximum:
+                raise ValueError(f"Invalid {field}.")
+            request[field] = value
+    return request, tools, required
+
+
+def events(response):
+    event = None
+    for raw in response:
+        line = raw.decode().strip()
+        if line.startswith("event: "):
+            event = line[7:]
+        elif line.startswith("data: "):
+            yield event, json.loads(line[6:])
+        elif not line:
+            event = None
+    raise OSError("StreamOE closed the connection before finishing.")
+
+
+class Handler(BaseHTTPRequestHandler):
+    def json_reply(self, status, value):
+        body = json.dumps(value).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def error(self, status, message):
+        self.json_reply(status, {"error": {"message": message, "type": "invalid_request_error" if status < 500 else "server_error"}})
+
+    def do_GET(self):
+        if self.path.rstrip("/") == "/v1/models":
+            self.json_reply(200, {"object": "list", "data": [
+                {"id": MODEL, "object": "model", "created": 0, "owned_by": "streamoe"}
+            ]})
+        else:
+            self.error(404, "Unknown endpoint.")
+
+    def do_POST(self):
+        if self.path.rstrip("/") != "/v1/chat/completions":
+            return self.error(404, "Unknown endpoint.")
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 262144:
+                raise ValueError("Invalid request size.")
+            body = json.loads(self.rfile.read(size))
+            request, tools, required = parse_request(body)
+        except (ValueError, UnicodeError) as exc:
+            return self.error(400, str(exc))
+
+        if not LOCK.acquire(timeout=180):
+            return self.error(503, "StreamOE is busy.")
+        started = False
+        streaming = body.get("stream") is True
+        metadata = {"id": "chatcmpl-" + uuid.uuid4().hex, "created": int(time.time()), "model": MODEL}
+
+        def emit(delta, finish=None):
+            chunk = dict(metadata, object="chat.completion.chunk", choices=[
+                {"index": 0, "delta": delta, "finish_reason": finish}
+            ])
+            self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
+            self.wfile.flush()
+
+        try:
+            if "rendered_prompt" in request:
+                latest = next((msg for msg in reversed(body["messages"])
+                               if msg.get("role") == "assistant"), {})
+                key = next((LAST_CALLS[call["id"]] for call in latest.get("tool_calls") or []
+                            if isinstance(call.get("id"), str) and call["id"] in LAST_CALLS), None)
+                request["cache_session"] = key or uuid.uuid4().hex
+            LAST_CALLS.clear()
+            upstream = urllib.request.Request(
+                ENGINE, data=json.dumps(request).encode(),
+                headers={"Content-Type": "application/json"}, method="POST",
+            )
+            with UPSTREAM.open(upstream, timeout=180) as response:
+                pieces = []
+                prefill_secs = None
+                for event, data in events(response):
+                    if event == "prefill":
+                        prefill_secs = data.get("secs")
+                    if event == "error":
+                        raise ValueError(data["error"])
+                    if streaming and not started and (event == "prefill" or "t" in data or event == "done"):
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream")
+                        self.send_header("Cache-Control", "no-cache")
+                        self.end_headers()
+                        started = True
+                        emit({"role": "assistant", "content": ""})
+                    if "t" in data:
+                        if streaming and not tools:
+                            emit({"content": data["t"]})
+                        else:
+                            pieces.append(data["t"])
+                    if event == "done":
+                        cached = data.get("cached_tokens", 0)
+                        prompt = data["prefill_tokens"] + cached
+                        tokens = data["tokens"]
+                        usage = {"prompt_tokens": prompt, "completion_tokens": tokens,
+                                 "total_tokens": prompt + tokens,
+                                 "prompt_tokens_details": {"cached_tokens": cached}}
+                        timings = {"prompt_n": data["prefill_tokens"], "cache_n": cached, "predicted_n": tokens,
+                                   "prompt_per_second": data["prefill_tok_s"],
+                                   "predicted_per_second": data["tok_s"],
+                                   "predicted_ms": data["decode_secs"] * 1000}
+                        if prefill_secs is not None:
+                            timings["prompt_ms"] = prefill_secs * 1000
+                        finish = "length" if data["tokens"] >= request["max_tokens"] else "stop"
+                        content, calls = decode_calls("".join(pieces), tools) if tools else ("".join(pieces), [])
+                        if required and not calls:
+                            raise ValueError("Model did not produce the required tool call.")
+                        if calls:
+                            finish = "tool_calls"
+                            LAST_CALLS.update((call["id"], request["cache_session"]) for call in calls)
+                        if streaming:
+                            if tools and content:
+                                emit({"content": content})
+                            if calls:
+                                emit({"tool_calls": [dict(call, index=i) for i, call in enumerate(calls)]})
+                            emit({}, finish)
+                            stats = dict(metadata, object="chat.completion.chunk", choices=[],
+                                         usage=usage, timings=timings)
+                            self.wfile.write(("data: " + json.dumps(stats) + "\n\n").encode())
+                            self.wfile.write(b"data: [DONE]\n\n")
+                        else:
+                            message = {"role": "assistant", "content": content or (None if calls else "")}
+                            if calls:
+                                message["tool_calls"] = calls
+                            self.json_reply(200, dict(metadata, object="chat.completion", choices=[
+                                {"index": 0, "message": message,
+                                 "finish_reason": finish}
+                            ], usage=usage, timings=timings))
+                        return
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except (OSError, ValueError) as exc:
+            code = 400 if str(exc).startswith("context full:") else 502
+            if started:
+                self.wfile.write(("data: " + json.dumps({"error": {"message": str(exc)}}) + "\n\n").encode())
+            else:
+                self.error(code, str(exc))
+        finally:
+            LOCK.release()
+
+
+if __name__ == "__main__":
+    ThreadingHTTPServer((os.environ.get("STREAMOE_BIND", "127.0.0.1"), 8078), Handler).serve_forever()
