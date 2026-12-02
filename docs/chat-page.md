@@ -260,6 +260,7 @@ larger where prefill is slow per token, such as Qwen3.5-397B-A17B at
 instead of 20.9 / 20.8 s (−32%), with 13–14 of 26–27 prompt tokens read
 while typing; prompt 1 gained nothing, as its draft prefill was still
 running at Enter. Decode speed was unchanged (0.53–0.59 tok/s).
+
 ## OpenAI-compatible text and tool requests
 
 The Qwen text adapter in `tools/chat/openai_adapter.py` serves

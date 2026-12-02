@@ -52,7 +52,8 @@ def decode_calls(answer, tools):
             args[key] = value
         if PARAM.sub("", params).strip() or not set(schema.get("required", ())).issubset(args):
             raise ValueError("Model produced incomplete function arguments.")
-        calls.append({"id": "call_" + uuid.uuid4().hex, "type": "function",
+        # Portable opaque ID: some clients strip punctuation before echoing it.
+        calls.append({"id": uuid.uuid4().hex, "type": "function",
                       "function": {"name": name, "arguments": json.dumps(args)}})
     content = CALL.sub("", answer).strip()
     if "<tool_call>" in content or "</tool_call>" in content:
