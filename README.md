@@ -1,5 +1,29 @@
 # streamoe
 
+## AlexRosbach fork · native Mac app and long-context chat
+
+This branch includes a SwiftUI chat and menu-bar app for a local StreamOE
+server. It streams replies, shows token usage and generation speed, and can
+insert a user-selected text file into the composer. Existing OpenAI-compatible
+clients can continue to use the same API. A client that owns MCP tools can
+pass their definitions and results through the adapter.
+
+The MacBook Air M2 profile uses Qwen3.6-35B-A3B with 3-bit experts, a 5 GiB
+engine limit, a compressed KV cache and a 65,536-token window shared by the
+prompt and output. The native app supplies a private key per conversation so
+follow-up questions can reuse the previous prompt checkpoint.
+
+On the 8 GB M2 Air, two short prompts generated 7.50 and 8.25 tokens/s.
+In a 60,703-token synthetic log, the model found three distinct errors.
+The first text arrived in 13 min 54 s. A follow-up identifying the worker
+for the middle error reused 60,608 tokens and finished in 12.56 s.
+
+- [Building the app, configuring the server and reproducing the M2 tests](docs/macbook-air-m2.md)
+- Design mockups of the [chat](docs/mockups/chat.png) and [server view](docs/mockups/server.png), plus an [interactive HTML version](docs/mockups/mac-workbench.html)
+- [License boundary, attribution and fork additions](NOTICE)
+
+The upstream project description and its measurements on other hardware follow.
+
 **Big models. Small machines. Hard limits.**
 
 streamoe is a pure-Rust Mixture-of-Experts inference engine for Apple

@@ -1,0 +1,113 @@
+# StreamOE on a MacBook Air M2
+
+## Native app and model server
+
+The SwiftUI app runs on Apple Silicon with macOS 13 or later. Build it on the target Mac with Xcode's Swift compiler. It uses macOS frameworks and calls a separately running StreamOE adapter. The app bundle is signed locally. The repository and app contain no model weights.
+
+```sh
+sh tools/mac/build.sh "$HOME/Applications/StreamOE.app"
+open "$HOME/Applications/StreamOE.app"
+```
+
+In **Modellserver**, enter the OpenAI-compatible base URL, including `/v1`. The app reads the address of an existing `local.streamoe.openwebui` user LaunchAgent when available. Start and stop controls apply to that agent and its companion `local.streamoe.chat` on the same Mac. Closing the app leaves independently managed services available to other clients. Chats are held in memory. Starting a new chat creates a new cache key. The file picker inserts up to 1 MiB of UTF-8 text into the composer, where it can be inspected before sending. The token limit still applies. The app reserves 1,024 tokens for each response.
+
+For a prepared Qwen3.6 model with a 3-bit expert pack, start the engine from `tools/chat`. Set `MODEL_DIR` to the prepared model directory. Use a second terminal at the repository root for the adapter. These commands bind to the local Mac. For an existing LAN deployment, retain the intended bind address in both service configurations.
+
+```sh
+STREAMMOE_LAYER_MAJOR_CHUNKS=12 cargo run --release --bin streammoe-chat -- --model "$MODEL_DIR" \
+  --listen 127.0.0.1 --port 8077 --precision 3 --cap-gib 5 \
+  --n-ctx 65536 --kv turbo4 --prefill-chunk 1024 --prefetch 2 \
+  --no-vision --no-web-ui
+```
+
+```sh
+# Use the existing Python environment containing Jinja2.
+STREAMOE_CONTEXT=65536 STREAMOE_ENGINE_TIMEOUT=1200 \
+STREAMOE_TEMPLATE="$MODEL_DIR/mlx-4bit/chat_template.jinja" \
+STREAMOE_ENGINE=http://127.0.0.1:8077/chat \
+python3 tools/chat/openai_adapter.py
+```
+
+The adapter exposes `/v1/models`, `/v1/chat/completions`, and `/v1/streamoe/status`. The model identifier ending in `-4bit` is retained for existing clients. The status endpoint reports the active expert precision and actual engine configuration. The optional `--no-web-ui` disables the embedded HTML page. The model API and existing external chat clients continue to work.
+
+The previous M2 profile used `--n-ctx 32768 --kv f16 --prefetch 6 --prefill-chunk 1024` and the default layer window. To return to it, restore those arguments, remove the layer-window override, set `STREAMOE_CONTEXT=32768` on the adapter and restart the two model services. Removing `--no-web-ui` also restores the optional native-engine web page.
+
+## Reproducible workloads
+
+The benchmark uses synthetic rows with one distinctive error code at one third of the input. The first question requests the code. A second question requests the worker name. A cold control sends that exact follow-up transcript with a fresh conversation key. The runner reports the returned text, first content latency, total latency, exact input and output token counts, reused tokens and server timings. Cold means **no reusable conversation checkpoint**. macOS and SSD caches were left in their normal state.
+
+```sh
+python3 tools/chat/bench_log_chat.py --rows 180 --cold-control --verify
+python3 tools/chat/bench_log_chat.py --rows 3370 --verify
+python3 tools/chat/bench_log_chat.py --rows 3370 --multi-marker --verify
+python3 tools/chat/bench_log_chat.py --decode
+```
+
+Pass `--base http://HOST:8078/v1` when testing a LAN server. Temperature is zero. Retrieval requests allow 24 output tokens. The two writing prompts allow 48 output tokens. The benchmark includes neither private logs nor tools with side effects.
+
+The multi-marker workload places separate incidents near 10%, 50% and 90% of the input. It checks all three codes in sequence and asks for the worker attached to the middle one. The following test uses the same Swift transport as the native app and checks that streamed text and usage arrive.
+
+```sh
+xcrun swiftc -parse-as-library tools/mac/ModelServer.swift tools/mac/CheckClient.swift -o /tmp/streamoe-client-check
+/tmp/streamoe-client-check http://127.0.0.1:8078/v1
+```
+
+## Measurements on the 8 GB M2 Air
+
+The test host was an Apple Silicon MacBook Air M2 with 8 GiB of unified memory, internal SSD and macOS 27.0. The StreamOE runs were text-only with one request slot, Qwen3.6-35B-A3B 3-bit experts and a 5 GiB engine budget. The experts came from the existing MLX 4-bit checkpoint at revision `38740b847e4cb78f352aba30aa41c76e08e6eb46`. The measurements below used the local OpenAI-compatible API on the Mac. Time to first text excludes role-only streaming events. Decode rates exclude input processing. The [per-request measurements](macbook-air-m2.csv) include token counts, elapsed times and hashes of the synthetic outputs. Empty I/O fields indicate that no corresponding engine counter was exported.
+
+| Synthetic log, 3,370 rows | Input tokens | Reused tokens | First text | Total | Exact answer |
+|---|---:|---:|---:|---:|---|
+| Initial request | 60,690 | 0 | 802.315 s | 806.407 s | `CEDAR-47` |
+| Follow-up | 60,717 | 60,608 | 9.600 s | 10.331 s | `import` |
+
+This run used `--kv turbo4 --prefill-chunk 1024 --prefetch 2` and the default four-chunk layer window. It exercised more than the previous 32,768-token limit. The initial scan read 75.65 input tokens/s. Generation at that context was 1.22 tokens/s on the five-token answer. Near the end of the run the engine reported a peak process footprint of about 4.66 GiB. System memory-pressure samples were normal. The second answer is a different task on the same document. For a like-for-like comparison, the smaller benchmark below repeats the same follow-up with a fresh conversation key.
+
+| Initial profile sweep, same inputs | Cold first text, 3,270 tokens | Warm follow-up / cold control, 3,297 tokens | Decode, 48 tokens | Expert reads per output token |
+|---|---:|---:|---:|---:|
+| Chunk 1,024 / prefetch 6 | 25.63 s | 7.46 / 26.16 s | 5.03 tok/s | 291.2 MiB |
+| Chunk 2,048 / prefetch 6 | 24.83 s | 7.40 / 25.26 s | 5.06 tok/s | 288.7 MiB |
+| Chunk 1,024 / prefetch 2 | 25.79 s | 7.48 / 26.08 s | 7.38 tok/s | 156.4 MiB |
+
+This preliminary sweep used the fork's earlier 512-token checkpoint alignment. Each warm follow-up reused 3,072 tokens and returned the same answer as its uncached control. The tighter alignment in the release leaves a 32–95-token suffix before any newly appended messages. Decode and SSD read volume in this table refer to the first writing prompt in `--decode`, issued after the log workload. Expert reads are engine counters, not SSD writes or whole-device I/O. FP16 KV at 65,536 with this 1,024-token chunk requested 5.09 GiB with a checkpoint. The engine dropped the checkpoint to fit 5 GiB, so that configuration was excluded from the reuse comparison.
+
+### SSD prefetch and long-input processing
+
+The second sweep started a fresh engine for each row and ran the same two 48-token prompts at temperature zero. Both prompts produced identical text across all five settings. The last row repeats the first to show run-to-run variation. The two middle columns measure text generation after input processing.
+
+| Experts read ahead | Chunks per layer window | Explanation, tok/s | Story, tok/s | Explanation, MiB read / output token |
+|---:|---:|---:|---:|---:|
+| 2 | 4 | 7.25 | 8.15 | 154.8 |
+| 0 | 4 | 4.63 | 4.92 | 112.5 |
+| 6 | 4 | 4.98 | 5.48 | 292.4 |
+| **2** | **12** | **7.50** | **8.25** | **154.7** |
+| 2 | 4 | 7.42 | 8.21 | 154.7 |
+
+With no read-ahead, the explanation spent 85.4 ms per output token waiting for expert I/O. With six it spent 90.9 ms and read substantially more data. Two experts reduced the wait to 44.0–45.5 ms in the four-chunk control runs. This selection is specific to the tested M2, SSD, model and budget.
+
+Larger layer windows let multiple input chunks use the same fetched experts. With a 650-row log (11,730 input tokens) and two experts read ahead, four chunks took 83.21 s to first text and 40.62 GiB of expert reads during input processing. Twelve chunks took 73.19 s and 19.35 GiB. Both returned the correct error code. The cached follow-up took 8.73–8.74 s to first text in both settings. The selected profile therefore uses `STREAMMOE_LAYER_MAJOR_CHUNKS=12`, `--prefill-chunk 1024` and `--prefetch 2`. To reproduce the input comparison, run the log benchmark with `--rows 650` after launching each profile. Record the engine's `io.prefill_disk_mib` from its request summary.
+
+Earlier on this same Mac, a 224-token general writing prompt compared the production 32K/F16 StreamOE 3-bit configuration with the separate AiiStream 4-bit runtime. StreamOE returned first text at 4.50 s and finished at 58.47 s. AiiStream returned first text at 15.99 s and finished at 55.42 s. Both reached the same output cap. This was an end-to-end comparison of two deployments with different quantization, not a pure runtime comparison. The exact prompt was `Schreibe einen zusammenhaengenden deutschen Sachtext von mindestens 300 Woertern. Erklaere fuer Einsteiger, wie ein Kuehlschrank Waerme von innen nach aussen befoerdert. Beginne direkt mit der Erklaerung.`
+
+### Final profile with three errors in a long log
+
+With the selected twelve-chunk window, the model retrieved three error codes placed near the beginning, middle and end of 3,370 synthetic log rows. The worker responsible for the middle error was unique in the document. These were fresh requests against the installed launchd services.
+
+| Request | Input tokens | Reused tokens | Output tokens | First text | Total | Exact answer |
+|---|---:|---:|---:|---:|---:|---|
+| Three codes in file order | 60,703 | 0 | 16 | 834.148 s | 852.081 s | `PINE-18,LIME-63,ELM-29` |
+| Worker for the middle code | 60,744 | 60,608 | 1 | 11.827 s | 12.560 s | `queue` |
+
+The first request processed 72.79 input tokens/s and generated 0.89 output tokens/s at this context length. Reuse left 136 input tokens to process on the follow-up. The four-chunk long run above used a different prompt and answer, so these two long runs cannot establish which window is faster at 60K. The direct window comparison used the same 11,730-token input. Both long tests measure exact retrieval from synthetic logs. They do not measure error diagnosis on production logs.
+
+## Reusing context
+
+For ordinary API chat, send the complete message history and a random, private `prompt_cache_key` for the lifetime of one conversation. The Mac app does this automatically. The single-slot engine retains one checkpoint. A changed token prefix, a different key or an intervening conversation can cause a cache miss. The server verifies exact token IDs before restoring state. A hit is reported as `usage.prompt_tokens_details.cached_tokens`. Total prompt tokens still include those cached tokens for context budgeting. Tool clients that return the adapter-issued call ID also retain their existing continuation behavior.
+
+The 65,536-token setting covers both input and reserved output. Tool descriptions, chat templates and prior replies count as input. For clients that set their own context window or timeout, configure those independently. The 1,200-second adapter read timeout allows slow first turns on this SSD-backed configuration.
+
+On the installed Mac, reserving 8,000 output tokens against a 60,690-token prompt returned HTTP 400. A synthetic function-call test requested `lookup_event` with integer ID 23 and returned the fixture code `ORCHID-81` in the follow-up. The restored-state regression also checked a changed prompt, a different session and equality with a fresh greedy answer. The native Swift transport returned `42` and streamed usage for the arithmetic smoke test.
+
+## Licenses
+
+The upstream [NOTICE](../NOTICE) defines the historical boundary at commit `7d73350`. The inherited MIT portions, including `crates/streammoe-metal`, keep their notices. The current combined engine and the additions in this fork are subject to the terms described in [LICENSE.md](../LICENSE.md), [LICENSE-MIT](../LICENSE-MIT) and the [Metal notices](../crates/streammoe-metal/NOTICE). The native app bundles these notices and license texts. Commercial use of the combined upstream tree requires separate licensing from the upstream author. The Qwen model and its MLX checkpoint are separate downloads with Apache-2.0 listed on their model cards. [Qwen model card](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) · [MLX checkpoint](https://huggingface.co/mlx-community/Qwen3.6-35B-A3B-4bit)
