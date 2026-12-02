@@ -543,7 +543,10 @@ impl Chat {
             None if cacheable => {
                 // Leave a short suffix for logits and template changes when the
                 // assistant/tool exchange is serialized again.
-                let anchor = (first.len() + cached_tokens).saturating_sub(32) / 512 * 512;
+                let prompt_len = first.len() + cached_tokens;
+                // Preserve the short-prompt fast path. For a long transcript,
+                // leave 32–95 tokens for the next turn to re-render or edit.
+                let anchor = if prompt_len >= 544 { (prompt_len - 32) / 64 * 64 } else { 0 };
                 let split = anchor.saturating_sub(cached_tokens);
                 let save = if split > 0 {
                     self.eval(k, &first[..split], StageOutput::Discard)
@@ -1108,6 +1111,7 @@ fn main() {
             .spawn(move || sampler(stats, cap)).unwrap();
     }
     let listen = arg(&args, "--listen").unwrap_or_else(|| "127.0.0.1".into());
+    let web_ui = !args.iter().any(|a| a == "--no-web-ui");
     let listener = TcpListener::bind((listen.as_str(), port)).expect("bind");
     eprintln!("[chat] ready: http://{listen}:{port}");
     // The acceptor thread answers the page and /stats itself, so those
@@ -1126,7 +1130,8 @@ fn main() {
             }
             let Some((method, target, body)) = read_request(&mut stream) else { continue };
             match (method.as_str(), target.split('?').next().unwrap_or("")) {
-                ("GET", "/") => respond(&mut stream, "200 OK", "text/html; charset=utf-8", PAGE),
+                ("GET", "/") if web_ui => respond(&mut stream, "200 OK", "text/html; charset=utf-8", PAGE),
+                ("GET", "/") => respond(&mut stream, "404 Not Found", "text/plain", "Web UI disabled."),
                 ("GET", "/stats") => {
                     let v = stats.lock().unwrap().to_string();
                     respond(&mut stream, "200 OK", "application/json", &v)

@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="de">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>StreamOE · App-Entwurf</title>
+<style>
+* {
+  box-sizing:border-box;
+}
+body {
+  margin:0;
+  background:#e4e6ea;
+  color:#252a32;
+  font:15px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+}
+main {
+  display:grid;
+  grid-template-columns:220px 1fr;
+  width:min(1080px,96vw);
+  min-height:640px;
+  margin:32px auto;
+  background:#fafafc;
+  border:1px solid #c1c6cb;
+  border-radius:16px;
+  box-shadow:0 12px 30px #3332;
+  overflow:hidden;
+}
+aside {
+  background:#e8ebee;
+  padding:23px 15px;
+  border-right:1px solid #d3d5d9;
+  display:flex;
+  flex-direction:column;
+  gap:8px;
+}
+.lights {
+  display:flex;
+  gap:7px;
+  margin:0 0 30px 6px;
+}
+.lights i {
+  height:12px;
+  width:12px;
+  border-radius:50%;
+  background:#fd675c;
+}
+.lights i:nth-child(2) {
+  background:#f5bf4f;
+}
+.lights i:nth-child(3) {
+  background:#63c773;
+}
+h1 {
+  font-size:23px;
+  letter-spacing:-.7px;
+  margin:0 0 14px;
+}
+aside h1 {
+  padding:0 8px;
+}
+a {
+  color:inherit;
+  text-decoration:none;
+}
+.nav {
+  padding:9px 10px;
+  border-radius:7px;
+  font-weight:550;
+}
+.nav em {
+  font-style:normal;
+  margin-right:8px;
+}
+.chatnav,body:has(#server:target) .servernav {
+  background:#d2dfdf;
+  color:#174e50;
+}
+body:has(#server:target) .chatnav {
+  background:none;
+  color:inherit;
+}
+.status {
+  margin-top:auto;
+  border-top:1px solid #cdd2d7;
+  padding:15px 6px 0;
+  font-size:13px;
+}
+.dot {
+  display:inline-block;
+  width:8px;
+  height:8px;
+  border-radius:100%;
+  background:#287b5c;
+  margin-right:5px;
+}
+small,.muted {
+  color:#59636e;
+}
+.view {
+  grid-column:2;
+  padding:27px 33px;
+  display:flex;
+  flex-direction:column;
+  min-width:0;
+}
+#server {
+  display:none;
+}
+#server:target {
+  display:flex;
+}
+main:has(#server:target) #chat {
+  display:none;
+}
+header {
+  display:flex;
+  justify-content:space-between;
+  align-items:flex-start;
+  border-bottom:1px solid #dadde1;
+  padding-bottom:15px;
+}
+header h1 {
+  margin:0 0 5px;
+}
+header small {
+  font-size:13px;
+}
+.metric {
+  text-align:right;
+  font-size:12px;
+  padding-top:4px;
+}
+.meter {
+  height:5px;
+  border-radius:6px;
+  background:#dce1e4;
+  margin-top:8px;
+}
+.meter b {
+  display:block;
+  width:40%;
+  height:100%;
+  border-radius:6px;
+  background:#367a80;
+}
+.line {
+  padding-top:18px;
+}
+.role {
+  font-weight:650;
+  font-size:13px;
+  margin:0 0 6px;
+}
+.line p {
+  margin:5px 0;
+  line-height:1.55;
+}
+.excerpt,.card {
+  border:1px solid #d4dadd;
+  border-radius:10px;
+  padding:12px 15px;
+  margin-top:14px;
+  background:white;
+}
+.excerpt {
+  border-left:3px solid #488989;
+}
+.excerpt code,code {
+  font:13px ui-monospace,Consolas,monospace;
+}
+.excerpt small,.card small {
+  display:block;
+  margin-top:5px;
+}
+.compose {
+  margin-top:auto;
+  padding-top:18px;
+}
+.field {
+  border:1px solid #cad1d5;
+  padding:13px 15px;
+  background:white;
+  border-radius:11px;
+  color:#657079;
+  display:flex;
+  justify-content:space-between;
+  align-items:center;
+}
+.key {
+  background:#25666b;
+  color:white;
+  padding:6px 12px;
+  border-radius:7px;
+}
+.summary {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:14px;
+}
+.sub {
+  color:#626b74;
+  font-size:13px;
+  margin:9px 0;
+}
+.card p {
+  margin:9px 0;
+}
+.foot {
+  margin-top:auto;
+  color:#626b74;
+  font-size:12px;
+}
+.label {
+  font-weight:600;
+  margin:22px 0 0;
+}
+.sample {
+  font-size:11px;
+  letter-spacing:.03em;
+  color:#626b74;
+  padding-top:14px;
+}
+@media(max-width:740px) {
+  main {
+    grid-template-columns:140px 1fr;
+  }
+  .view {
+    padding:18px 14px;
+  }
+  aside {
+    padding:16px 7px;
+  }
+  .metric {
+    max-width:145px;
+  }
+}
+</style>
+<body>
+  <main>
+    <aside>
+      <div class="lights"><i></i><i></i><i></i></div>
+      <h1>StreamOE</h1>
+      <a class="nav chatnav" href="#chat"><em>◌</em>Chat</a>
+      <a class="nav servernav" href="#server"><em>⇄</em>Modellserver</a>
+      <div class="status">
+        <span class="dot"></span>Modell bereit<br>
+        <small>Qwen · 35B · 3 Bit</small>
+      </div>
+    </aside>
+    <section class="view" id="server">
+      <header>
+        <div><h1>Modellserver</h1><small>Verbindung und Laufzeit</small></div>
+      </header>
+      <p class="label">Modellserver</p>
+      <div class="card">
+        <div class="summary">
+          <b>OpenAI-kompatible API</b>
+          <span><i class="dot"></i>Erreichbar</span>
+        </div>
+        <small>Basis-URL für die Modell-API</small>
+      </div>
+      <p class="label">Laufzeit</p>
+      <div class="card">
+        <b>Kontextfenster</b>
+        <p>65.536 Tokens</p>
+        <small>Gemeinsames Budget für Eingabe und Antwort</small>
+      </div>
+      <div class="card">
+        <b>Modellspeicher</b>
+        <p>5 GiB Engine-Limit · 3-Bit-Experten</p>
+        <small>Vision ausgeschaltet</small>
+      </div>
+      <p class="foot">OpenAI-kompatible Clients verwenden dieselbe Basis-URL.</p>
+      <span class="sample">App-Entwurf · Beispieldaten</span>
+    </section>
+    <section class="view" id="chat">
+      <header>
+        <div><h1>Chat</h1><small>Qwen3.6-35B-A3B</small></div>
+        <div class="metric">
+          Kontext · 26.180 / 65.536 Tokens
+          <div class="meter"><b></b></div>
+        </div>
+      </header>
+      <div class="line">
+        <div class="role">Du</div>
+        <p>Welche Störung fällt in diesem Auszug auf?</p>
+      </div>
+      <div class="excerpt">
+        <b>Eingefügter Log-Auszug</b>
+        <small><code>137 WARN import timeout</code></small>
+      </div>
+      <div class="line">
+        <div class="role">StreamOE</div>
+        <p>In Zeile 137 meldet der Importdienst einen Timeout. Die benachbarten Einträge zeigen erfolgreiche Läufe. Der Auszug enthält keinen Hinweis auf die Ursache.</p>
+      </div>
+      <div class="sub">112 Ausgabetokens · 4,1 Tokens/s</div>
+      <div class="compose">
+        <div class="field">Nachricht an das lokale Modell … <span class="key">↑</span></div>
+      </div>
+      <span class="sample">App-Entwurf · Beispieldaten</span>
+    </section>
+  </main>
+</body>
+</html>

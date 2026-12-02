@@ -62,3 +62,12 @@ Other references
   distributed under its own license, which applies to your use of it.
 - Parts of this code were written with AI assistance (Anthropic's
   Claude); see CONTRIBUTORS.md.
+
+AlexRosbach fork additions
+--------------------------
+The native client in tools/mac, its mockups, the fork's chat adapter,
+and its benchmark additions are provided under PolyForm Noncommercial
+1.0.0 (LICENSE.md). Existing MIT-covered code and upstream notices
+retain their original terms. The app uses Apple's system frameworks.
+Model weights are distributed separately. This fork includes no code
+from Ollama, AiiStream or TurboFieldfare.

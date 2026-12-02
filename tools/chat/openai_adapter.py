@@ -6,12 +6,14 @@ from jinja2 import Environment
 import threading
 import time
 import urllib.request
+import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MODEL = "qwen3.6-35b-a3b-4bit"
 ENGINE = os.environ.get("STREAMOE_ENGINE", "http://127.0.0.1:8077/chat")
 CONTEXT = int(os.environ.get("STREAMOE_CONTEXT", "32768"))
+ENGINE_TIMEOUT = int(os.environ.get("STREAMOE_ENGINE_TIMEOUT", "1200"))
 LOCK = threading.Lock()
 # Only the most recent tool turn can still own the engine's single checkpoint.
 # Protected by LOCK. Bind continuation to an opaque ID issued to this client.
@@ -128,7 +130,12 @@ def parse_request(body):
     if type(max_tokens) is not int or not 1 <= max_tokens < CONTEXT:
         raise ValueError(f"max_tokens must be between 1 and {CONTEXT-1}.")
     request = {"max_tokens": max_tokens, "think": False}
-    if tools or any(m["role"] == "tool" or "tool_calls" in m for m in history):
+    # A client opts in with an opaque conversation key. Exact token matching
+    # and the single checkpoint are handled by the engine, including edits.
+    cache_key = body.get("prompt_cache_key")
+    if cache_key is not None and (not isinstance(cache_key, str) or not 1 <= len(cache_key) <= 96):
+        raise ValueError("prompt_cache_key must be a string of 1 to 96 characters.")
+    if cache_key or tools or any(m["role"] == "tool" or "tool_calls" in m for m in history):
         if required:
             instruction = "You must call one of the supplied functions to answer this turn."
             if history[0]["role"] == "system":
@@ -138,6 +145,8 @@ def parse_request(body):
         request["rendered_prompt"] = TEMPLATE.render(
             messages=history, tools=tools, add_generation_prompt=True, enable_thinking=False,
         )
+        if cache_key:
+            request["cache_session"] = "conversation:" + cache_key
     else:
         request.update(message=history.pop()["content"], history=history)
     for field, maximum in (("temperature", 2), ("top_p", 1)):
@@ -175,7 +184,14 @@ class Handler(BaseHTTPRequestHandler):
         self.json_reply(status, {"error": {"message": message, "type": "invalid_request_error" if status < 500 else "server_error"}})
 
     def do_GET(self):
-        if self.path.rstrip("/") == "/v1/models":
+        path = self.path.rstrip("/")
+        if path == "/v1/streamoe/status":
+            try:
+                with UPSTREAM.open(urllib.parse.urljoin(ENGINE, "info"), timeout=3) as response:
+                    self.json_reply(200, json.load(response))
+            except (OSError, ValueError):
+                self.error(503, "Engine status is temporarily unavailable.")
+        elif path == "/v1/models":
             self.json_reply(200, {"object": "list", "data": [
                 {"id": MODEL, "object": "model", "created": 0, "owned_by": "streamoe"}
             ]})
@@ -187,7 +203,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.error(404, "Unknown endpoint.")
         try:
             size = int(self.headers.get("Content-Length", "0"))
-            if not 0 < size <= 262144:
+            if not 0 < size <= 2 * 1024 * 1024:
                 raise ValueError("Invalid request size.")
             body = json.loads(self.rfile.read(size))
             request, tools, required = parse_request(body)
@@ -208,7 +224,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
 
         try:
-            if "rendered_prompt" in request:
+            if "rendered_prompt" in request and "cache_session" not in request:
                 latest = next((msg for msg in reversed(body["messages"])
                                if msg.get("role") == "assistant"), {})
                 key = next((LAST_CALLS[call["id"]] for call in latest.get("tool_calls") or []
@@ -219,7 +235,7 @@ class Handler(BaseHTTPRequestHandler):
                 ENGINE, data=json.dumps(request).encode(),
                 headers={"Content-Type": "application/json"}, method="POST",
             )
-            with UPSTREAM.open(upstream, timeout=180) as response:
+            with UPSTREAM.open(upstream, timeout=ENGINE_TIMEOUT) as response:
                 pieces = []
                 prefill_secs = None
                 for event, data in events(response):
@@ -291,4 +307,5 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    ThreadingHTTPServer((os.environ.get("STREAMOE_BIND", "127.0.0.1"), 8078), Handler).serve_forever()
+    port = int(os.environ.get("STREAMOE_PORT", "8078"))
+    ThreadingHTTPServer((os.environ.get("STREAMOE_BIND", "127.0.0.1"), port), Handler).serve_forever()
