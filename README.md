@@ -1,4 +1,15 @@
-# streamoe
+# StreamOE Lab
+
+StreamOE Lab is AlexRosbach's experimental fork of StreamOE. The native
+Mac app, the OpenAI-compatible adapter and the measurements on the 8 GB
+MacBook Air M2 are on the
+[Mac development branch](https://github.com/AlexRosbach/streamoe/tree/perf/agent-prefill).
+
+The current tree combines MIT-licensed components with changes covered by
+PolyForm Noncommercial 1.0.0. Ordinary commercial operation, including
+internal company workflows, requires separate permission for those changes.
+[License boundary and attribution](NOTICE) · [PolyForm terms](LICENSE.md) ·
+[MIT terms](LICENSE-MIT)
 
 **Big models. Small machines. Hard limits.**
 
