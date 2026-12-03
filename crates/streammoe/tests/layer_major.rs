@@ -26,7 +26,7 @@ mod common;
 use std::path::PathBuf;
 
 use common::diff_helpers::default_a3b_paths;
-use streammoe::{Ctx, OpenConfig};
+use streammoe::{Ctx, KvFormat, OpenConfig};
 
 const GIB: u64 = 1 << 30;
 const DECODE: usize = 6;
@@ -41,7 +41,7 @@ struct Setup {
     layer_major: Option<usize>,
 }
 
-fn open(s: Setup) -> Ctx {
+fn open(s: Setup, kv_format: KvFormat) -> Ctx {
     let p = default_a3b_paths();
     let root = std::env::var_os("STREAMMOE_TEST_ROOT").map_or(p.root.clone(), PathBuf::from);
     let gib: f64 = std::env::var("STREAMMOE_TEST_CAP_GIB").map_or(4.0, |g| g.parse().expect("GiB"));
@@ -49,6 +49,7 @@ fn open(s: Setup) -> Ctx {
         n_ctx: 2048,
         mem_cap: Some((gib * GIB as f64) as u64),
         max_checkpoints: 0,
+        kv_format,
         prefill_chunk: Some(64),
         prefill_staging_experts: s.staging,
         prefill_overlap_groups: Some(s.overlap),
@@ -110,13 +111,13 @@ fn assert_bit_identical(label: &str, a: &Run, b: &Run) {
 fn check(setups: &[(Option<usize>, usize)]) {
     for &(staging, overlap) in setups {
         let base = {
-            let mut ctx = open(Setup { staging, overlap, layer_major: None });
+            let mut ctx = open(Setup { staging, overlap, layer_major: None }, OpenConfig::default().kv_format);
             run(&mut ctx)
         };
         // One window of 4 chunks; windows of 2 + 2; 3 + a 1-chunk tail.
         for chunks in [4, 2, 3] {
             let s = Setup { staging, overlap, layer_major: Some(chunks) };
-            let mut ctx = open(s);
+            let mut ctx = open(s, OpenConfig::default().kv_format);
             let got = run(&mut ctx);
             eprintln!(
                 "[layer_major] staging {staging:?}, overlap {overlap}, {chunks} chunks a window: \
@@ -140,4 +141,16 @@ fn layer_major_matches_chunk_major_full_staging() {
 #[ignore = "needs a3b weights; run scripts/check_test_host.sh first"]
 fn layer_major_matches_chunk_major_bounded_staging() {
     check(&[(Some(64), 0), (Some(64), 1), (Some(16), 1)]);
+}
+
+#[test]
+#[ignore = "needs a3b weights; run on a host with room for one model"]
+fn turbo4_prefix_reuse_matches_full_reconstruction() {
+    let setup = Setup { staging: Some(64), overlap: 0, layer_major: None };
+    let reference = run(&mut open(setup, KvFormat::Turbo4));
+    // Two windows exercise reuse within a layer and reconstruction after
+    // other layers have used the shared expansion buffer.
+    let windows = Setup { layer_major: Some(2), ..setup };
+    let reused = run(&mut open(windows, KvFormat::Turbo4));
+    assert_bit_identical("Turbo4 prefix reuse", &reference, &reused);
 }

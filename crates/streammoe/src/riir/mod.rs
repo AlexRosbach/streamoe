@@ -3138,6 +3138,7 @@ impl RsCtx<MetalBackend> {
                     full_attn_graph_scratch,
                     moe_graph_scratch,
                     true,
+                    false,
                 )
                 .map_err(|_| RsError::EvalFailed)?;
             } else {
@@ -3420,6 +3421,7 @@ impl RsCtx<MetalBackend> {
                         full_attn_graph_scratch,
                         moe_c,
                         !bounded,
+                        c != 0,
                     )
                     .map_err(|_| RsError::EvalFailed)?;
                 } else {

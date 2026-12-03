@@ -19,6 +19,7 @@ enum Page: String, CaseIterable {
     @Published var running = false
     @Published var checking = false
     @Published var usedTokens = 0
+    @Published private(set) var keepLoaded = true
     private var history: [ChatLine] = []
     private var key = UUID().uuidString
     private var generation: Task<Void, Never>?
@@ -39,6 +40,7 @@ enum Page: String, CaseIterable {
             guard value == address else { return }
             model = id
             status = engine
+            keepLoaded = engine?.keep_loaded ?? true
             notice = engine == nil ? "Modell erreichbar. Laufzeitdaten derzeit nicht verfügbar." : nil
         } catch {
             guard value == address else { return }
@@ -96,6 +98,14 @@ enum Page: String, CaseIterable {
     }
 
     func stop() { generation?.cancel() }
+
+    func setKeepLoaded(_ value: Bool) {
+        guard address == ModelServer.installedAddress, status?.residency_control == true else { return }
+        do {
+            try LocalService.setKeepLoaded(value)
+            keepLoaded = value
+        } catch { notice = error.localizedDescription }
+    }
 
     func changeService(running desired: Bool) async {
         guard !running, !checking, address == ModelServer.installedAddress, LocalService.installed else { return }
@@ -226,6 +236,7 @@ struct MainWindow: View {
             }
             Section("Laufzeit") {
                 if let x = s.status {
+                    if let loaded = x.loaded { LabeledContent("Modell", value: loaded ? "Geladen" : "Bei Bedarf") }
                     LabeledContent("Kontextfenster", value: "\(x.info.n_ctx) Tokens")
                     LabeledContent("Experten", value: "\(x.info.precision) Bit")
                     LabeledContent("Kontextspeicher", value: x.info.kv_format)
@@ -236,6 +247,12 @@ struct MainWindow: View {
             }
             if s.address == ModelServer.installedAddress && LocalService.installed {
                 Section("Lokaler Dienst") {
+                    if s.status?.residency_control == true {
+                        Toggle("Modell geladen lassen", isOn: Binding(get: { s.keepLoaded }, set: s.setKeepLoaded))
+                        let minutes = (s.status?.idle_seconds ?? 600) / 60
+                        Text("Ausgeschaltet wird der Speicher nach \(minutes) Minuten Leerlauf freigegeben. Die nächste Anfrage lädt das Modell wieder.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     HStack {
                         Button("Starten") { Task { await s.changeService(running: true) } }
                         Button("Anhalten") { confirmStop = true }
@@ -243,6 +260,12 @@ struct MainWindow: View {
                 }
             }
         }.formStyle(.grouped).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .task {
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 15_000_000_000) } catch { return }
+                await s.refresh()
+            }
+        }
     }
 }
 

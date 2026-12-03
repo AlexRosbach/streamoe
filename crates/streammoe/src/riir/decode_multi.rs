@@ -368,7 +368,7 @@ impl RsCtx<MetalBackend> {
                 let mut o_proj = None;
                 for t in 0..n {
                     let kv_state = full_kv_mut(&mut *seq_states[seq_of(t)], layer_idx)?;
-                    let (a, o) = full_attn_host_attention(&ctxs[t], layer_idx, rope[t], kv_state).map_err(fail)?;
+                    let (a, o) = full_attn_host_attention(metal, &ctxs[t], layer_idx, rope[t], kv_state).map_err(fail)?;
                     args.push(a);
                     o_proj = Some(o);
                 }

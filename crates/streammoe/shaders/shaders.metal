@@ -3847,6 +3847,60 @@ static inline uint kv_head_bytes(uint fmt, uint d) {
     return fmt == 1u ? d * 2u : (fmt == 2u ? 4u + d / 2u : 4u + d * 3u / 8u);
 }
 
+// Split the long token axis across SIMD groups. Each lane owns four packed
+// bytes (eight head coordinates). Max-subtracted partials merge exactly in
+// real arithmetic and only the occupied rows of the compressed store are read.
+static inline float turbo4_level(uint c) {
+    return c < 8 ? -KV_LEVELS4[7-c] : KV_LEVELS4[c-8];
+}
+kernel void turbo4_decode_parts(
+    device const float* query [[buffer(0)]], device const uchar* keys [[buffer(1)]],
+    device const uchar* values [[buffer(2)]], device float* partial [[buffer(3)]],
+    constant uint* dims [[buffer(4)]], uint group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint tiles = dims[3], h = group / tiles, first = (group % tiles) * dims[4];
+    uint kvh = h / (dims[1] / dims[2]);
+    float q[8], acc[8] = {};
+    for (uint j = 0; j < 8; ++j) q[j] = query[h*256 + lane*8 + j];
+    float m = -INFINITY, sum = 0;
+    for (uint pos = first; pos < min(first + dims[4], dims[0]); ++pos) {
+        size_t record = ((size_t)pos*dims[2] + kvh)*132;
+        device const uchar* k = keys + record;
+        device const uchar* v = values + record;
+        uint kc = ((device const uint*)(k+4))[lane];
+        uint vc = ((device const uint*)(v+4))[lane];
+        float dot = 0;
+        for (uint j = 0; j < 8; ++j) dot += q[j] * turbo4_level((kc >> (4*j)) & 15);
+        float score = simd_sum(dot) * (*(device const float*)k) / 16.0f;
+        float next = max(m, score), a = exp(m - next), b = exp(score - next);
+        sum = sum*a + b;
+        float weight = b * (*(device const float*)v);
+        for (uint j = 0; j < 8; ++j) acc[j] = acc[j]*a + weight*turbo4_level((vc >> (4*j)) & 15);
+        m = next;
+    }
+    device float* dest = partial + (size_t)group*258;
+    if (lane == 0) { dest[0] = m; dest[1] = sum; }
+    for (uint j = 0; j < 8; ++j) dest[2+lane*8+j] = acc[j];
+}
+
+kernel void turbo4_decode_merge(
+    device const float* partial [[buffer(0)]], device float* out [[buffer(1)]],
+    constant uint* dims [[buffer(4)]], uint h [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint tiles = dims[3];
+    device const float* src = partial + (size_t)h*tiles*258;
+    float peak = -INFINITY;
+    for (uint t = 0; t < tiles; ++t) peak = max(peak, src[t*258]);
+    float sum = 0, acc[8] = {};
+    for (uint t = 0; t < tiles; ++t) {
+        device const float* row = src + t*258;
+        float w = exp(row[0]-peak);
+        sum += w*row[1];
+        for (uint j = 0; j < 8; ++j) acc[j] += w*row[2+lane*8+j];
+    }
+    for (uint j = 0; j < 8; ++j) out[h*256+lane*8+j] = acc[j]/sum;
+}
+
 // In-place unnormalized FWHT over `y[0..d)`; same butterflies as `fwht`.
 static inline void kv_fwht(threadgroup float* y, uint d, uint j) {
     for (uint h = 1; h < d; h <<= 1) {

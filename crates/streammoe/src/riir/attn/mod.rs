@@ -1,6 +1,7 @@
 pub mod full_attn_forward;
 pub mod gpu_attn;
 pub mod kv_quant;
+mod turbo4_decode;
 pub mod gpu_linear_attn;
 pub mod gpu_mla;
 pub mod gpu_rope;

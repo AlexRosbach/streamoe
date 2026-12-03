@@ -197,15 +197,19 @@ impl Chat {
     /// The model thread's next request. While a draft has tokens to
     /// prefill, steps run between requests (a request waits at most one
     /// step); otherwise it blocks.
-    pub(crate) fn next_request<T>(&mut self, rx: &Receiver<T>) -> Option<T> {
+    pub(crate) fn next_request<T>(&mut self, rx: &Receiver<T>, tick: Option<std::time::Duration>)
+        -> Result<T, std::sync::mpsc::RecvTimeoutError> {
         loop {
             if self.draft_todo().is_none() {
-                return rx.recv().ok();
+                return match tick {
+                    Some(timeout) => rx.recv_timeout(timeout),
+                    None => rx.recv().map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
+                };
             }
             match rx.try_recv() {
-                Ok(m) => return Some(m),
+                Ok(m) => return Ok(m),
                 Err(TryRecvError::Empty) => self.draft_step(),
-                Err(TryRecvError::Disconnected) => return None,
+                Err(TryRecvError::Disconnected) => return Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
             }
         }
     }

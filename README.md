@@ -13,10 +13,21 @@ engine limit, a compressed KV cache and a 65,536-token window shared by the
 prompt and output. The native app supplies a private key per conversation so
 follow-up questions can reuse the previous prompt checkpoint.
 
-On the 8 GB M2 Air, two short prompts generated 7.50 and 8.25 tokens/s.
-In a 60,703-token synthetic log, the model found three distinct errors.
-The first text arrived in 13 min 54 s. A follow-up identifying the worker
-for the middle error reused 60,608 tokens and finished in 12.56 s.
+On the local single-slot server, **Modellserver → Modell geladen lassen**
+keeps the engine ready between requests, including when the app is closed.
+Turning the switch off releases the model after ten idle minutes. The API
+stays available and reloads the model on the next chat request. The tested
+Qwen3.6 configuration also uses Metal to read its compressed Turbo4 context
+directly when generating tokens against long histories.
+
+On the 8 GB M2 Air, two short prompts generated 7.50 and 8.25 tokens/s in
+the initial profile tests. With packed Turbo4 decode, a 48-token explanation
+at 11,820 input tokens reached 3.88 and 5.26 tokens/s in two runs, compared
+with 3.75 before. The model found three
+errors in a 60,703-token synthetic log. Its first text took 14 min 47 s,
+compared with 13 min 54 s previously. The 16-token answer generated at
+2.63 versus 0.89 tokens/s. A follow-up identifying the worker for the middle
+error reused 60,608 tokens and finished in 11.81 s.
 
 - [Building the app, configuring the server and reproducing the M2 tests](docs/macbook-air-m2.md)
 - Design mockups of the [chat](docs/mockups/chat.png) and [server view](docs/mockups/server.png), plus an [interactive HTML version](docs/mockups/mac-workbench.html)

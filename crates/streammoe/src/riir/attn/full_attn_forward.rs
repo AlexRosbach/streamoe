@@ -264,7 +264,7 @@ pub(in crate::riir) fn full_attn_pre_moe_layer_forward(
             f()
         }
     });
-    let (gpu_attn_args, o_proj) = full_attn_host_attention(gpu, layer_idx, pos, kv_state)?;
+    let (gpu_attn_args, o_proj) = full_attn_host_attention(metal, gpu, layer_idx, pos, kv_state)?;
     let cmdbuf = queue.new_command_buffer();
     post_attention_pre_moe(metal, cmdbuf, gpu, layer_idx, k_active, o_proj, gpu_attn_args, None)
 }
@@ -419,6 +419,7 @@ pub(in crate::riir) fn encode_full_attn_cmd1_steps(
 /// its args) or run SDPA on the CPU into `o_proj_stack`. Several tokens
 /// in order append and attend causally: each sees the rows before it.
 pub(in crate::riir) fn full_attn_host_attention(
+    metal: &mut MetalContext,
     gpu: &GpuLayerCtx<'_>,
     layer_idx: usize,
     pos: [i32; 3],
@@ -551,8 +552,8 @@ pub(in crate::riir) fn full_attn_host_attention(
     // `tests/expert_source_equivalence.rs` sets `cpu` to compare the
     // expert sources bit for bit.
     let kv_len = kv_state.len;
-    // A quantized cache (`kv_format` ≠ F32) always takes the CPU
-    // path, which reads the stored rows directly.
+    // The F32 fast path and the packed Turbo4 path below have different
+    // layouts and scratch requirements.
     let gpu_attn_ready = fa_idx.is_some()
         && kv_state.fmt == KvFormat::F32
         && kv_len >= 32
@@ -579,10 +580,23 @@ pub(in crate::riir) fn full_attn_host_attention(
             kv_len: kv_len as u32,
         })
     } else {
-        // CPU SDPA fallback. Slice the caches to the occupied prefix
-        // and stage the result into batch_out[6] for o_proj.
+        // Compute attention over the occupied prefix, then stage it for o_proj.
         let mut attn_out = vec![0.0f32; q_dim];
-        if kv_state.fmt != KvFormat::F32 {
+        let packed_gpu = cfg!(feature = "model-qwen3-6-35b-a3b")
+            && kv_state.fmt == KvFormat::Turbo4 && v.head_dim == 256
+            && kv_len >= 1024 && decode_sdpa_override() != Some(false);
+        let used_gpu = if packed_gpu {
+            if let Some((scratch, _)) = kv_state.f32_scratch {
+                super::turbo4_decode::attend(
+                    metal, &v, kv_len as usize, &q_host, q_gate_host.as_deref(),
+                    buffer_pool.handle(kv_state.k_id.expect("allocated K")),
+                    buffer_pool.handle(kv_state.v_id.expect("allocated V")),
+                    buffer_pool.handle(buffers.gpu_attn_q), buffer_pool.handle(scratch),
+                    buffer_pool.handle(buffers.gpu_attn_out), &mut attn_out,
+                )?
+            } else { false }
+        } else { false };
+        if !used_gpu && kv_state.fmt != KvFormat::F32 {
             // SAFETY: as below — no GPU work in flight on the cache.
             let (k_rows, v_rows) = unsafe {
                 (
@@ -601,7 +615,7 @@ pub(in crate::riir) fn full_attn_host_attention(
                 v_rows,
                 &mut attn_out,
             );
-        } else {
+        } else if !used_gpu {
         // SAFETY: shared-storage KV buffers; CPU SDPA fallback runs
         // with no GPU work in flight on the cache (CMD1 committed and
         // waited above; CMD2 not yet built).
@@ -829,6 +843,8 @@ pub(in crate::riir) fn batched_full_attn_layer_forward<B>(
     // boundary buffers for a bounded layer-major window's
     // `moe_window_forward`).
     run_moe: bool,
+    // Only true for adjacent chunks of the same layer in one layer-major window.
+    reuse_kv_prefix: bool,
 ) -> Result<(), LayerForwardError>
 where
     B: Backend,
@@ -1070,9 +1086,12 @@ where
             kv_start: kv_start as u32,
         });
         if sdpa_k != k_cache_id {
+            // Scratch is shared by layers and requests. The first chunk must
+            // reconstruct the entire prefix, including after a checkpoint restore.
+            let first = if reuse_kv_prefix { kv_start as u32 } else { 0 };
             for (label, quantize, row_start, n_rows) in [
                 ("full_attn.kv_quant", true, kv_start as u32, n),
-                ("full_attn.kv_dequant", false, 0, kv_start as u32 + n),
+                ("full_attn.kv_dequant", false, first, kv_start as u32 + n - first),
             ] {
                 g.push(Op::KvConvertRows {
                     label,

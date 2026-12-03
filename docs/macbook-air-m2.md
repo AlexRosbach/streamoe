@@ -17,7 +17,7 @@ For a prepared Qwen3.6 model with a 3-bit expert pack, start the engine from `to
 STREAMMOE_LAYER_MAJOR_CHUNKS=12 cargo run --release --bin streammoe-chat -- --model "$MODEL_DIR" \
   --listen 127.0.0.1 --port 8077 --precision 3 --cap-gib 5 \
   --n-ctx 65536 --kv turbo4 --prefill-chunk 1024 --prefetch 2 \
-  --no-vision --no-web-ui
+  --no-vision --no-web-ui --residency-control
 ```
 
 ```sh
@@ -29,6 +29,8 @@ python3 tools/chat/openai_adapter.py
 ```
 
 The adapter exposes `/v1/models`, `/v1/chat/completions`, and `/v1/streamoe/status`. The model identifier ending in `-4bit` is retained for existing clients. The status endpoint reports the active expert precision and actual engine configuration. The optional `--no-web-ui` disables the embedded HTML page. The model API and existing external chat clients continue to work.
+
+For the local single-slot launch agent, enable `--residency-control` to show **Modell geladen lassen** in the Mac app's **Modellserver** view. The default keeps the model's working set and checkpoint ready under the configured engine budget. Routed experts still stream from SSD. With the switch off, the engine releases the working set ten minutes after the last completed chat or draft. Model discovery and status polling remain available during that interval and while unloaded. A chat from any client wakes the model. The client must send its conversation history again after unloading. The preference is stored atomically in the user's `Library/Application Support/StreamOE/residency` file and works while the app is closed. `--idle-seconds` changes the idle interval for tests.
 
 The previous M2 profile used `--n-ctx 32768 --kv f16 --prefetch 6 --prefill-chunk 1024` and the default layer window. To return to it, restore those arguments, remove the layer-window override, set `STREAMOE_CONTEXT=32768` on the adapter and restart the two model services. Removing `--no-web-ui` also restores the optional native-engine web page.
 
@@ -114,7 +116,43 @@ Use the first request of `bench_log_chat.py --rows 400 --verify` to reproduce th
 
 For a read-only reference, four passes over the first 4 GiB of an existing local model shard used Darwin `F_NOCACHE` and 4 MiB reads. One reader reached 1.11 and 1.26 GB/s. Four concurrent readers on separate contiguous ranges reached 1.42 and 1.33 GB/s. This measures file throughput on this installation under these test conditions. Physical traffic during inference includes other processes. The GPU activity counter does not measure arithmetic throughput or memory-bandwidth saturation.
 
-In the earlier 60,703-token three-error run, the engine recorded 43.5 s of expert staging during 833.6 s of prompt processing. A sample during the separate 60,690-token run found the engine waiting for a Metal command buffer in batched full attention. For generation with a long context, the [full-attention code](../crates/streammoe/src/riir/attn/full_attn_forward.rs) routes the compressed Turbo4 cache through CPU attention. For prompt processing it expands the attended prefix into temporary buffers before GPU attention. These are separate profiling targets. The cost of the conversion alone was not measured.
+In the earlier 60,703-token three-error run, the engine recorded 43.5 s of expert staging during 833.6 s of prompt processing. A sample during the separate 60,690-token run found the engine waiting for a Metal command buffer in batched full attention. That build used CPU attention for compressed Turbo4 during generation. During prompt processing it expanded the attended prefix into temporary buffers for each chunk. The cost of the conversion alone was not measured.
+
+### Turbo4 optimizations and model residency
+
+The [full-attention path](../crates/streammoe/src/riir/attn/full_attn_forward.rs) now reconstructs the prefix once when processing adjacent chunks of one layer in a layer-major window. Later chunks expand only their newly appended rows. Each new layer or window starts with a fresh reconstruction. For a first window of twelve 1,024-token chunks this reduces the rows expanded per full-attention layer from 79,872 to 12,288.
+
+For Qwen3.6-35B-A3B with Turbo4, the [Metal decode path](../crates/streammoe/src/riir/attn/turbo4_decode.rs) starts at 1,024 occupied tokens where the prefill scratch is available. It reads packed keys and values directly, computes partial attention over 64-row tiles, and merges their softmax-weighted outputs. The two passes reuse buffers included in the existing memory budget. Short histories retain the CPU path. Set `STREAMMOE_DECODE_SDPA=cpu` to diagnose the decode change independently.
+
+The before/after workload placed three error codes in 650 synthetic rows, asked for the middle worker, and requested a 48-token explanation. All three returned texts matched between builds. The tests used the same M2, expert pack, 65,536-token window, 5 GiB budget, prefetch and layer settings. Timing figures below are individual runs.
+
+| 650 rows | Prior build | Optimized, isolated service | Optimized, installed service |
+|---|---:|---:|---:|
+| 11,743 input tokens, first text | 78.224 s | 73.505 s | 82.934 s |
+| Three codes in order, total | 82.669 s | 76.884 s | 87.425 s |
+| Worker lookup after checkpoint reuse, total | 10.901 s | 10.430 s | 10.398 s |
+| 48-token explanation at 11,820 input tokens, generation | 3.75 tok/s | 5.26 tok/s | 3.88 tok/s |
+| Same explanation, total including prompt processing | 21.681 s | 17.839 s | 20.885 s |
+
+| 3,370 rows, same three markers | Prior build | Optimized build |
+|---|---:|---:|
+| 60,703 input tokens, first text | 834.148 s | 887.165 s |
+| All three codes, generation over 16 tokens | 0.89 tok/s | 2.63 tok/s |
+| All three codes, total | 852.081 s | 893.250 s |
+| Correct worker, total with 60,608 cached tokens | 12.560 s | 11.814 s |
+| 48-token explanation at 60,780 input tokens | — | 2.91 tok/s |
+
+The measured first pass at 60K was 53 seconds slower, despite the reduction in repeated cache expansion. These timings include the full model and were taken in separate runs. They establish faster generation in the paired examples. They do not establish a general first-turn speedup. The engine reported a 4.65 GiB process footprint near the end of the optimized first pass.
+
+An isolated prefill test compared the existing direct-device Metal kernels on a synthetic 1,024-token query block with 16 query heads, two KV heads and 256 coordinates per head. The median time over three dispatches for the ordinary and two-head grouped variants was 197 / 222 ms at 12,288 KV rows, 620 / 603 ms at 32,768 and 1,173 / 1,121 ms at 60,416. A grouped dispatch at 60,416 also took 1,253 ms. In a separate trial at 12,288 rows the staging variants took 1,328–1,496 ms. The installed profile keeps the ordinary direct-device kernel. These are isolated dispatch timings, and the grouped variant's modest gains at the two longer lengths have not been validated in an end-to-end run.
+
+Reproduce the two log sizes with `python3 tools/chat/bench_log_chat.py --rows 650 --multi-marker --explain-worker --verify` and `--rows 3370`. The Metal numerical check compares every output coordinate against CPU attention with gated queries at 64, 65, 512, 1,024, 1,093 and 4,096 stored rows. The absolute tolerance is 0.00003. Median times for one full-attention layer (seven warm repetitions) were 0.493 ms on four CPU threads versus 0.648 ms on Metal at 512 rows, 0.955 versus 0.816 ms at 1,024, and 3.033 versus 1.293 ms at 4,096. This informed the 1,024-row cutoff. The full-model prefill regression also compared logits and serialized state bit for bit with complete prefix reconstruction across windows, decode and reset.
+
+The model-residency test used a four-second idle interval. On unload the engine process's resident set fell from 3,765 MiB to 275 MiB. Status requests kept the engine unloaded. The first chat request then reloaded the model and correctly returned `42`. Re-enabling residency proactively loaded the engine and kept it ready beyond the idle interval. Production uses 600 seconds with **Modell geladen lassen** enabled.
+
+The managed single-slot server answers `/info` on its HTTP listener during long turns. Its memory reading comes from the one-second sampler. The token position reflects the last completed operation. The regression test holds a chat request on the model worker and verifies a simultaneous status request over a separate TCP connection.
+
+The packed Turbo4 decode kernels and the residency controls are fork additions under PolyForm Noncommercial 1.0.0. Attribution for the inherited engine and Metal code is described below.
 
 ## Reusing context
 

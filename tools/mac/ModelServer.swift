@@ -19,6 +19,10 @@ struct EngineStatus: Decodable {
     struct Memory: Decodable { let current_gib: Double? }
     let info: Info
     let memory: Memory
+    let loaded: Bool?
+    let residency_control: Bool?
+    let keep_loaded: Bool?
+    let idle_seconds: Int?
 }
 
 struct ServerError: LocalizedError {
@@ -33,6 +37,13 @@ enum LocalService {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/\(job).plist")
     }
     static var installed: Bool { jobs.allSatisfy { FileManager.default.fileExists(atPath: plist($0).path) } }
+    static func setKeepLoaded(_ keep: Bool) throws {
+        let directory = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/StreamOE", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try Data((keep ? "always\n" : "idle\n").utf8)
+            .write(to: directory.appendingPathComponent("residency"), options: .atomic)
+    }
     private static func launchctl(_ args: [String]) throws -> Int32 {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/launchctl")

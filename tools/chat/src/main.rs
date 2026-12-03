@@ -896,13 +896,56 @@ impl Chat {
     }
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
+fn accept_requests(
+    listener: TcpListener, web_ui: bool, stats: Arc<Mutex<Value>>,
+    public_status: Option<Arc<Mutex<Value>>>, public_policy: PathBuf,
+) -> mpsc::Receiver<(TcpStream, String, String, Vec<u8>)> {
+    let (tx, rx) = mpsc::channel::<(TcpStream, String, String, Vec<u8>)>();
+    std::thread::Builder::new().name("chat-accept".into()).spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let timeout = Some(std::time::Duration::from_secs(5));
+            if stream.set_read_timeout(timeout).is_err() || stream.set_write_timeout(timeout).is_err() {
+                continue;
+            }
+            let Some((method, target, body)) = read_request(&mut stream) else { continue };
+            match (method.as_str(), target.split('?').next().unwrap_or("")) {
+                ("GET", "/") if web_ui => respond(&mut stream, "200 OK", "text/html; charset=utf-8", PAGE),
+                ("GET", "/") => respond(&mut stream, "404 Not Found", "text/plain", "Web UI disabled."),
+                ("GET", "/stats") => {
+                    let v = stats.lock().unwrap().to_string();
+                    respond(&mut stream, "200 OK", "application/json", &v)
+                }
+                ("GET", "/info") if public_status.is_some() => {
+                    // Model discovery and the local switch stay responsive throughout
+                    // a long turn. Token position is from the last completed operation.
+                    let mut view = public_status.as_ref().unwrap().lock().unwrap().clone();
+                    view["keep_loaded"] = json!(keep_model_loaded(&public_policy));
+                    if view["loaded"] == true {
+                        let sampled = stats.lock().unwrap();
+                        if sampled["ram_gib"].is_number() {
+                            view["memory"]["current_gib"] = sampled["ram_gib"].clone();
+                            view["memory"]["peak_gib"] = sampled["ram_peak_gib"].clone();
+                        }
+                    }
+                    respond(&mut stream, "200 OK", "application/json", &view.to_string())
+                }
+                _ => {
+                    if tx.send((stream, method, target, body)).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    }).unwrap();
+    rx
+}
+
+fn open_chat(args: &[String]) -> Chat {
     let home = std::env::var("HOME").unwrap();
     let base = PathBuf::from(
         arg(&args, "--model").unwrap_or(format!("{home}/models/qwen3-6-35b-a3b")),
     );
-    let port: u16 = arg(&args, "--port").map_or(8077, |v| v.parse().unwrap());
     let cap = arg(&args, "--cap-gib").map(|v| v.parse::<f64>().unwrap());
     let n_ctx: usize = arg(&args, "--n-ctx").map_or(8192, |v| v.parse().unwrap());
     let kv = match arg(&args, "--kv").as_deref() {
@@ -1103,7 +1146,69 @@ fn main() {
     let _ = chat.im_start;
     eprintln!("[chat] {} — open in {:.1} s, footprint {}", chat.info, chat.info["open_secs"],
               chat.memory(0));
+    chat
+}
 
+fn keep_model_loaded(path: &std::path::Path) -> bool {
+    !matches!(std::fs::read_to_string(path).as_deref(), Ok("idle\n"))
+}
+
+#[cfg(test)]
+mod residency_tests {
+    use super::*;
+
+    #[test]
+    fn status_remains_available_while_the_model_worker_holds_a_chat() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let policy = std::env::temp_dir().join(format!("streamoe-residency-test-{}", std::process::id()));
+        std::fs::write(&policy, "idle\n").unwrap();
+        let snapshot = Arc::new(Mutex::new(json!({"loaded":true,"memory":{},"keep_loaded":true})));
+        let stats = Arc::new(Mutex::new(json!({"ram_gib":4.65,"ram_peak_gib":4.7})));
+        let model_queue = accept_requests(listener, false, stats, Some(snapshot), policy.clone());
+        let mut busy = TcpStream::connect(address).unwrap();
+        busy.write_all(b"POST /chat HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+        let held = model_queue.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(held.2, "/chat");
+        let mut status = TcpStream::connect(address).unwrap();
+        status.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        status.write_all(b"GET /info HTTP/1.1\r\n\r\n").unwrap();
+        let mut response = String::new();
+        status.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"));
+        let body: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["loaded"], true);
+        assert_eq!(body["keep_loaded"], false);
+        assert_eq!(body["memory"]["current_gib"], 4.65);
+        assert!(model_queue.try_recv().is_err());
+        std::fs::remove_file(policy).unwrap();
+    }
+}
+
+fn residency_status(chat: Option<&Chat>, info: &Value, managed: bool, keep: bool, idle: Duration) -> Value {
+    json!({
+        "info": chat.map_or(info, |c| &c.info),
+        "memory": chat.map_or_else(|| json!({}), |c| c.memory(0)),
+        "loaded": chat.is_some(), "residency_control": managed, "keep_loaded": keep,
+        "idle_seconds": idle.as_secs()
+    })
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let port: u16 = arg(&args, "--port").map_or(8077, |v| v.parse().unwrap());
+    let mut chat = open_chat(&args);
+    let cap = chat.info["cap_gib"].as_f64();
+    let max_chats = chat.convs.len();
+    let precisions: Vec<u32> = serde_json::from_value(chat.info["precisions"].clone()).unwrap();
+    let managed = max_chats == 1 && args.iter().any(|a| a == "--residency-control");
+    let policy = PathBuf::from(std::env::var_os("HOME").unwrap())
+        .join("Library/Application Support/StreamOE/residency");
+    let idle = Duration::from_secs(arg(&args, "--idle-seconds")
+        .map_or(600, |v| v.parse::<u64>().expect("invalid idle seconds")).max(1));
+    let snapshot = managed.then(|| Arc::new(Mutex::new(
+        residency_status(Some(&chat), &chat.info, true, keep_model_loaded(&policy), idle)
+    )));
     let stats = Arc::new(Mutex::new(json!({})));
     {
         let stats = stats.clone();
@@ -1120,41 +1225,55 @@ fn main() {
     // scheduler loop below.
     // One request per connection; dropping the stream closes the socket,
     // which is what ends the page's read of a streamed answer.
-    let (tx, rx) = mpsc::channel::<(TcpStream, String, String, Vec<u8>)>();
-    std::thread::Builder::new().name("chat-accept".into()).spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { continue };
-            let timeout = Some(std::time::Duration::from_secs(5));
-            if stream.set_read_timeout(timeout).is_err() || stream.set_write_timeout(timeout).is_err() {
-                continue;
-            }
-            let Some((method, target, body)) = read_request(&mut stream) else { continue };
-            match (method.as_str(), target.split('?').next().unwrap_or("")) {
-                ("GET", "/") if web_ui => respond(&mut stream, "200 OK", "text/html; charset=utf-8", PAGE),
-                ("GET", "/") => respond(&mut stream, "404 Not Found", "text/plain", "Web UI disabled."),
-                ("GET", "/stats") => {
-                    let v = stats.lock().unwrap().to_string();
-                    respond(&mut stream, "200 OK", "application/json", &v)
-                }
-                _ => {
-                    if tx.send((stream, method, target, body)).is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    }).unwrap();
+    let rx = accept_requests(listener, web_ui, stats, snapshot.clone(), policy.clone());
     let json_ok = |s: &mut TcpStream, v: Value| respond(s, "200 OK", "application/json", &v.to_string());
     let sse_head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
                     Cache-Control: no-cache\r\nConnection: close\r\n\r\n";
     if max_chats == 1 {
-        // Between requests, prefill the draft being typed (if any).
-        while let Some((mut stream, method, target, body)) = chat.next_request(&rx) {
-            match (method.as_str(), target.split('?').next().unwrap_or("")) {
-                ("GET", "/info") => {
-                    let v = json!({"info": chat.info, "memory": chat.memory(0)});
-                    json_ok(&mut stream, v)
+        let tick = managed.then_some(std::time::Duration::from_secs(1));
+        let info = chat.info.clone();
+        let mut resident = Some(chat);
+        let mut last_use = Instant::now();
+        loop {
+            let keep = !managed || keep_model_loaded(&policy);
+            if keep && resident.is_none() {
+                resident = Some(open_chat(&args));
+                last_use = Instant::now();
+            } else if !keep && last_use.elapsed() >= idle && resident.is_some() {
+                drop(resident.take());
+                eprintln!("[chat] idle model unloaded");
+            }
+            if let Some(state) = &snapshot {
+                *state.lock().unwrap() = residency_status(resident.as_ref(), &info, true, keep, idle);
+            }
+            let message = if let Some(chat) = resident.as_mut() {
+                chat.next_request(&rx, tick)
+            } else {
+                rx.recv_timeout(tick.expect("unloaded only in managed mode"))
+            };
+            let (mut stream, method, target, body) = match message {
+                Ok(m) => m,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            let path = target.split('?').next().unwrap_or("");
+            if method == "GET" && path == "/info" {
+                json_ok(&mut stream, residency_status(resident.as_ref(), &info, managed, keep, idle));
+                continue;
+            }
+            if resident.is_none() && !(method == "POST" && matches!(path, "/chat" | "/draft" | "/precision")) {
+                if method == "POST" && path == "/reset" { json_ok(&mut stream, json!({"memory":{}})); }
+                else { respond(&mut stream, "404 Not Found", "text/plain", "not found"); }
+                continue;
+            }
+            if resident.is_none() {
+                resident = Some(open_chat(&args));
+                if let Some(state) = &snapshot {
+                    *state.lock().unwrap() = residency_status(resident.as_ref(), &info, true, keep, idle);
                 }
+            }
+            let chat = resident.as_mut().expect("model is loaded");
+            match (method.as_str(), path) {
                 ("POST", "/reset") => {
                     chat.reset(0);
                     let v = json!({"memory": chat.memory(0)});
@@ -1176,10 +1295,12 @@ fn main() {
                     if stream.write_all(sse_head.as_bytes()).is_ok() {
                         chat.turn(&req, stream);
                     }
+                    last_use = Instant::now();
                 }
                 ("POST", "/draft") => {
                     let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                     let v = chat.draft_post(&req);
+                    last_use = Instant::now();
                     json_ok(&mut stream, v)
                 }
                 _ => respond(&mut stream, "404 Not Found", "text/plain", "not found"),

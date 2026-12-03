@@ -66,6 +66,7 @@ def main():
     parser.add_argument("--decode", action="store_true", help="Measure the same two generic writing prompts")
     parser.add_argument("--verify", action="store_true", help="Fail on a wrong answer or unexpected cache reuse")
     parser.add_argument("--multi-marker", action="store_true", help="Retrieve three errors at 10%, 50%, and 90%")
+    parser.add_argument("--explain-worker", action="store_true", help="Measure a 48-token explanation on the same log")
     args = parser.parse_args()
     if args.rows < 3:
         parser.error("--rows must be at least 3")
@@ -100,6 +101,15 @@ def main():
             question = ("Which worker reported LIME-63? Return only the worker name." if args.multi_marker
                         else "Which worker reported the ERROR? Return only the worker name.")
             history += [{"role": "assistant", "content": answer}, {"role": "user", "content": question}]
+        elif label == "follow-up" and args.explain_worker:
+            question = ("Write a detailed explanation of why logging the name of the responsible worker "
+                        "is useful. Use at least 120 words.")
+            context = history + [{"role": "assistant", "content": answer}, {"role": "user", "content": question}]
+            text, metrics = complete(base, model, context, key, 48)
+            print(json.dumps(dict(case="explain-worker", rows=args.rows, answer=text, **metrics)), flush=True)
+            if args.verify and (not text.strip() or (args.rows >= 40 and
+                    metrics["usage"]["prompt_tokens_details"]["cached_tokens"] == 0)):
+                raise SystemExit("Incomplete explanation or missed conversation checkpoint")
 
 
 if __name__ == "__main__":
