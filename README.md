@@ -1,6 +1,17 @@
-# streamoe
+# StreamOE Lab
 
 ## AlexRosbach fork · native Mac app and long-context chat
+
+StreamOE Lab is the name of this experimental StreamOE fork. The deployed
+API keeps its existing model identifier for client compatibility.
+
+**Business use.** The current combined tree contains changes under
+PolyForm Noncommercial 1.0.0. Running it for ordinary commercial operations,
+including an internal company workflow, requires separate permission from
+the relevant rights holder. The MIT grant described for the historical
+revision and specified paths applies to those parts. Model weights carry
+their own terms. [License boundary and attribution](NOTICE) ·
+[PolyForm terms](LICENSE.md) · [MIT terms](LICENSE-MIT)
 
 This branch includes a SwiftUI chat and menu-bar app for a local StreamOE
 server. It streams replies, shows token usage and generation speed, and can
