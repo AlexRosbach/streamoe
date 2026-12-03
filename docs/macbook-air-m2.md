@@ -30,6 +30,12 @@ python3 tools/chat/openai_adapter.py
 
 The adapter exposes `/v1/models`, `/v1/chat/completions`, and `/v1/streamoe/status`. The model identifier ending in `-4bit` is retained for existing clients. The status endpoint reports the active expert precision and actual engine configuration. The optional `--no-web-ui` disables the embedded HTML page. The model API and existing external chat clients continue to work.
 
+The commands above reproduce the earlier 5 GiB reference. The deployed December 3 profile sets `--cap-gib 5.75` and the engine LaunchAgent's `ProcessType` to `Interactive`. Its other inference arguments match those shown. Keep the two-expert prefetch and four attention threads for the measured configuration.
+
+Set `STREAMOE_MODEL_ALIASES` to a comma-separated list when existing clients need additional model names. Discovery lists each name and chat responses echo the requested name. The M2 cutover retained `talspulse-qwen36-35b-iq3` as an alias. Both model names route to the same StreamOE process with 3-bit experts. The engine and adapter bind to loopback. A subnet-restricted reverse proxy exposes discovery and chat to LAN clients.
+
+For clients requesting `response_format` of `json_object` or `json_schema`, install `jsonschema` alongside Jinja2 in the adapter's Python environment. The tested versions are 4.26.0 and 3.1.6 respectively. The adapter instructs the model to produce JSON and validates its completed answer locally before delivering the content. Streaming structured content is buffered until validation completes. A schema mismatch returns an error. Ordinary text streams incrementally. External schema references are not retrieved.
+
 For the local single-slot launch agent, enable `--residency-control` to show **Modell geladen lassen** in the Mac app's **Modellserver** view. The default keeps the model's working set and checkpoint ready under the configured engine budget. Routed experts still stream from SSD. With the switch off, the engine releases the working set ten minutes after the last completed chat or draft. Model discovery and status polling remain available during that interval and while unloaded. A chat from any client wakes the model. The client must send its conversation history again after unloading. The preference is stored atomically in the user's `Library/Application Support/StreamOE/residency` file and works while the app is closed. `--idle-seconds` changes the idle interval for tests.
 
 The previous M2 profile used `--n-ctx 32768 --kv f16 --prefetch 6 --prefill-chunk 1024` and the default layer window. To return to it, restore those arguments, remove the layer-window override, set `STREAMOE_CONTEXT=32768` on the adapter and restart the two model services. Removing `--no-web-ui` also restores the optional native-engine web page.
@@ -74,6 +80,23 @@ This run used `--kv turbo4 --prefill-chunk 1024 --prefetch 2` and the default fo
 This preliminary sweep used the fork's earlier 512-token checkpoint alignment. Each warm follow-up reused 3,072 tokens and returned the same answer as its uncached control. The tighter alignment in the release leaves a 32–95-token suffix before any newly appended messages. Decode and SSD read volume in this table refer to the first writing prompt in `--decode`, issued after the log workload. Expert reads are engine counters, not SSD writes or whole-device I/O. FP16 KV at 65,536 with this 1,024-token chunk requested 5.09 GiB with a checkpoint. The engine dropped the checkpoint to fit 5 GiB, so that configuration was excluded from the reuse comparison.
 
 ### SSD prefetch and long-input processing
+
+#### Production service retest, 3 December 2026
+
+Two fixed 48-token writing tasks were repeated on the 8 GB Air with a single slot and a 65,536-token context. Each run processed all 32 input tokens for the explanation or all 28 for the story. The generated text hashes matched the original reference for both tasks. Clock times below are measured by the streaming client. Output speed is reported by the engine.
+
+| Service configuration | Explanation, output tokens/s | Story, output tokens/s |
+| --- | ---: | ---: |
+| Historical reference, 5 GiB (one run each) | 7.50 | 8.25 |
+| Restored login service, 5 GiB (median of three each) | 4.97 | 5.23 |
+| Interactive service, 5 GiB (median of two each) | 7.27 | 7.87 |
+| Interactive service, 5.75 GiB (final check, median of three each) | **7.95** | **8.26** |
+
+With the final profile, median first text / completion was **3.06 / 9.11 s** for the explanation and **2.77 / 8.58 s** for the story. The original measurements were 3.25 / 9.65 s and 2.85 / 8.67 s. One attention thread or three prefetched experts at 5 GiB did not improve both tasks. The intermediate profiles were selected using separate tuning runs. All final checks went through the subnet-restricted LAN endpoint. Five Talspulse/llama.cpp Metal configurations on this machine peaked at 2.63 tokens/s on the explanation. [Talspulse trial settings and timings](https://github.com/AlexRosbach/Talspulse/blob/67c31fe/docs/benchmarks.md#metal-profiles-compared-with-streamoe)
+
+On a fresh 650-row log (11,743 input tokens), the final service recovered all three markers in order in 79.15 s. Its follow-up identified the correct worker, `queue`, in 10.27 s, reusing 11,648 input tokens. The sampled engine peak reported by the runtime was 5.36 GiB. During 89 system memory-pressure samples, macOS reported both normal and warning levels. Pressure was normal after the request. This retest exercised a partial window. The 60K-token results below used the earlier 5 GiB configuration.
+
+#### Prefetch parameter sweep
 
 The second sweep started a fresh engine for each row and ran the same two 48-token prompts at temperature zero. Both prompts produced identical text across all five settings. The last row repeats the first to show run-to-run variation. The two middle columns measure text generation after input processing.
 

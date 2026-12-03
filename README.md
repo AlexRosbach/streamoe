@@ -19,7 +19,7 @@ insert a user-selected text file into the composer. Existing OpenAI-compatible
 clients can continue to use the same API. A client that owns MCP tools can
 pass their definitions and results through the adapter.
 
-The MacBook Air M2 profile uses Qwen3.6-35B-A3B with 3-bit experts, a 5 GiB
+The deployed MacBook Air M2 profile uses Qwen3.6-35B-A3B with 3-bit experts, a 5.75 GiB
 engine limit, a compressed KV cache and a 65,536-token window shared by the
 prompt and output. The native app supplies a private key per conversation so
 follow-up questions can reuse the previous prompt checkpoint.
@@ -31,8 +31,10 @@ stays available and reloads the model on the next chat request. The tested
 Qwen3.6 configuration also uses Metal to read its compressed Turbo4 context
 directly when generating tokens against long histories.
 
-On the 8 GB M2 Air, two short prompts generated 7.50 and 8.25 tokens/s in
-the initial profile tests. With packed Turbo4 decode, a 48-token explanation
+On the 8 GB M2 Air, the production login service generated **7.95 and 8.26 tokens/s**
+on two short writing prompts, with first text after **3.06 and 2.77 seconds**
+(medians of three runs each). The original 5 GiB trials recorded 7.50 and 8.25 tokens/s.
+With packed Turbo4 decode, a 48-token explanation
 at 11,820 input tokens reached 3.88 and 5.26 tokens/s in two runs, compared
 with 3.75 before. The model found three
 errors in a 60,703-token synthetic log. Its first text took 14 min 47 s,

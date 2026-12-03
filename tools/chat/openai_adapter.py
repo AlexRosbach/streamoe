@@ -11,6 +11,8 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MODEL = "qwen3.6-35b-a3b-4bit"
+MODELS = tuple(dict.fromkeys([MODEL, *(name.strip() for name in
+    os.environ.get("STREAMOE_MODEL_ALIASES", "").split(",") if name.strip())]))
 ENGINE = os.environ.get("STREAMOE_ENGINE", "http://127.0.0.1:8077/chat")
 CONTEXT = int(os.environ.get("STREAMOE_CONTEXT", "32768"))
 ENGINE_TIMEOUT = int(os.environ.get("STREAMOE_ENGINE_TIMEOUT", "1200"))
@@ -65,8 +67,36 @@ def decode_calls(answer, tools):
 UPSTREAM = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def parse_request(body):
-    if not isinstance(body, dict) or body.get("model") != MODEL:
+def response_schema(body):
+    option = body.get("response_format")
+    if option is None or option == {"type": "text"}:
+        return None
+    if not isinstance(option, dict):
+        raise ValueError("Invalid response_format.")
+    if option.get("type") == "json_object":
+        return {"type": "object"}
+    definition = option.get("json_schema")
+    if option.get("type") != "json_schema" or not isinstance(definition, dict) or not isinstance(definition.get("schema"), dict):
+        raise ValueError("Expected json_object or a JSON schema.")
+    return definition["schema"]
+
+
+def schema_validator(schema):
+    try:
+        from jsonschema import Draft202012Validator
+        from jsonschema.exceptions import SchemaError
+        from referencing import Registry
+    except ImportError as exc:
+        raise ValueError("JSON output requires the jsonschema package on the adapter.") from exc
+    try:
+        Draft202012Validator.check_schema(schema)
+    except SchemaError as exc:
+        raise ValueError("Invalid JSON response schema.") from exc
+    return Draft202012Validator(schema, registry=Registry())
+
+
+def parse_request(body, schema=None):
+    if not isinstance(body, dict) or body.get("model") not in MODELS:
         raise ValueError(f"Select model {MODEL}.")
     if body.get("n", 1) != 1:
         raise ValueError("This provider supports one response.")
@@ -124,6 +154,17 @@ def parse_request(body):
             history[-1]["tool_calls"] = calls
     if history[-1]["role"] not in ("user", "tool"):
         raise ValueError("The last message must be from the user or a tool.")
+    if schema is not None:
+        instruction = (
+            "The following JSON Schema defines the required answer format:\n"
+            + json.dumps(schema, separators=(",", ":"))
+            + "\nAnswer the user's question with a JSON instance. Fill its fields with the actual results. "
+              "Do not repeat the schema or include Markdown."
+        )
+        if history[0]["role"] == "system":
+            history[0]["content"] += "\n" + instruction
+        else:
+            history.insert(0, {"role": "system", "content": instruction})
     max_tokens = body.get("max_completion_tokens", body.get("max_tokens"))
     if max_tokens is None:
         max_tokens = 512
@@ -193,7 +234,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.error(503, "Engine status is temporarily unavailable.")
         elif path == "/v1/models":
             self.json_reply(200, {"object": "list", "data": [
-                {"id": MODEL, "object": "model", "created": 0, "owned_by": "streamoe"}
+                {"id": name, "object": "model", "created": 0, "owned_by": "streamoe"} for name in MODELS
             ]})
         else:
             self.error(404, "Unknown endpoint.")
@@ -206,7 +247,11 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < size <= 2 * 1024 * 1024:
                 raise ValueError("Invalid request size.")
             body = json.loads(self.rfile.read(size))
-            request, tools, required = parse_request(body)
+            if not isinstance(body, dict):
+                raise ValueError("Expected a JSON request object.")
+            schema = response_schema(body)
+            validator = schema_validator(schema) if schema is not None else None
+            request, tools, required = parse_request(body, schema)
         except (ValueError, UnicodeError) as exc:
             return self.error(400, str(exc))
 
@@ -214,7 +259,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.error(503, "StreamOE is busy.")
         started = False
         streaming = body.get("stream") is True
-        metadata = {"id": "chatcmpl-" + uuid.uuid4().hex, "created": int(time.time()), "model": MODEL}
+        metadata = {"id": "chatcmpl-" + uuid.uuid4().hex, "created": int(time.time()), "model": body["model"]}
 
         def emit(delta, finish=None):
             chunk = dict(metadata, object="chat.completion.chunk", choices=[
@@ -251,7 +296,7 @@ class Handler(BaseHTTPRequestHandler):
                         started = True
                         emit({"role": "assistant", "content": ""})
                     if "t" in data:
-                        if streaming and not tools:
+                        if streaming and not tools and validator is None:
                             emit({"content": data["t"]})
                         else:
                             pieces.append(data["t"])
@@ -270,13 +315,21 @@ class Handler(BaseHTTPRequestHandler):
                             timings["prompt_ms"] = prefill_secs * 1000
                         finish = "length" if data["tokens"] >= request["max_tokens"] else "stop"
                         content, calls = decode_calls("".join(pieces), tools) if tools else ("".join(pieces), [])
+                        if validator is not None and not calls:
+                            try:
+                                parsed = json.loads(content)
+                                if not validator.is_valid(parsed):
+                                    raise ValueError("JSON did not match the requested schema.")
+                                content = json.dumps(parsed, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+                            except Exception as exc:
+                                raise ValueError("The model did not return valid JSON for the requested schema.") from exc
                         if required and not calls:
                             raise ValueError("Model did not produce the required tool call.")
                         if calls:
                             finish = "tool_calls"
                             LAST_CALLS.update((call["id"], request["cache_session"]) for call in calls)
                         if streaming:
-                            if tools and content:
+                            if (tools or validator is not None) and content:
                                 emit({"content": content})
                             if calls:
                                 emit({"tool_calls": [dict(call, index=i) for i, call in enumerate(calls)]})
