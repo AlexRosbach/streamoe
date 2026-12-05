@@ -74,6 +74,7 @@ use the same single inference slot. The Qwen3.6 profile uses Turbo4 KV.
 | Automatic function selection and tool result over the LAN | 43.45 s for both turns. Correct function, batch argument, call ID and fresh receipt. The final answer wrapped the receipt in JSON. |
 | Three markers in 90 synthetic log lines | All three in order, 422 input tokens, 18.44 s total |
 | Three markers in 1,000 synthetic log lines over the LAN | All three in order, 4,062 input tokens, first text in 38.26 s, 47.89 s total |
+| Three markers in 16,350 synthetic log lines | All three in order, 65,462 input tokens, zero cached, first text in 14 min 36.65 s, 14 min 47.48 s total |
 
 These are individual measurements. The same 48-token prompt ran at
 7.57 tokens/s on native Qwen3.6 and 3.32 tokens/s on the separate Qwen4
@@ -82,6 +83,14 @@ The [earlier report](qwen4-macbook-air-m2.md) describes those settings.
 For a reproducible native run, use `tools/chat/bench_qwen_upgrade.py` with
 the native API model ID and `--case short`, `--case tool` or `--case log`.
 All prompts contain synthetic data.
+
+The long-log test used the same native binary and adapter on an isolated
+loopback port after the regular service released its memory. It processed
+74.69 input tokens/s and peaked at 5.30 GiB. The same log took 14 min 11 s
+on native Qwen3.6 and 22 min 12 s on the separate Qwen4 runtime. After the
+test, a Windows client selected each native model through the LAN endpoint
+and verified its answer. The original keep-loaded preference was restored.
+[Machine-readable native benchmark results](native-qwen4-m2-results.json)
 
 ## Sources
 

@@ -1,0 +1,169 @@
+{
+  "hardware": "MacBook Air M2, 8 GB unified memory",
+  "context_tokens": 65536,
+  "engine_cap_gib": 5.75,
+  "long_run_peak_gib": 5.302281215786934,
+  "cases": [
+    {
+      "case": "short",
+      "model": "qwen4-35b-a3b-3bit",
+      "prompt_sha256": "d9020720588ef227a1465a1f3e1103eb7a59d88e39200fdcdca6c50f04726657",
+      "first_s": 4,
+      "total_s": 27.902,
+      "finish": "length",
+      "usage": {
+        "prompt_tokens": 43,
+        "completion_tokens": 48,
+        "total_tokens": 91,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "timings": {
+        "prompt_n": 43,
+        "cache_n": 0,
+        "predicted_n": 48,
+        "prompt_per_second": 10.821280450658515,
+        "predicted_per_second": 2.0085753824460912,
+        "predicted_ms": 23897.53475,
+        "prompt_ms": 3973.65175
+      },
+      "reply": "A refrigerator works by using a cycle of compression and expansion of a refrigerant to transfer heat from the interior of the appliance to the surrounding environment. At its core, the system relies on four main components: the compressor, condenser coil,",
+      "ok": true,
+      "elapsed_s": 27.902
+    },
+    {
+      "case": "tool",
+      "model": "qwen4-35b-a3b-3bit",
+      "ok": true,
+      "exact_format": false,
+      "expected": "R-DBC593B8",
+      "reply": "```json\n{\n  \"receipt\": \"R-DBC593B8\"\n}\n```",
+      "call": {
+        "finish": "tool_calls",
+        "usage": {
+          "prompt_tokens": 229,
+          "completion_tokens": 29,
+          "total_tokens": 258,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        },
+        "total_s": 23.068
+      },
+      "follow_up": {
+        "first_s": 20.375,
+        "total_s": 20.376,
+        "finish": "stop",
+        "usage": {
+          "prompt_tokens": 284,
+          "completion_tokens": 23,
+          "total_tokens": 307,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        },
+        "timings": {
+          "prompt_n": 284,
+          "cache_n": 0,
+          "predicted_n": 23,
+          "prompt_per_second": 34.38751707702715,
+          "predicted_per_second": 1.9021379521636366,
+          "predicted_ms": 12091.657165999999,
+          "prompt_ms": 8258.810875
+        }
+      },
+      "elapsed_s": 43.447
+    },
+    {
+      "case": "log",
+      "model": "qwen4-35b-a3b-3bit",
+      "rows": 90,
+      "expected": "PINE-18,LIME-63,ELM-29",
+      "prompt_sha256": "bc19ddbd5948f55a1660e778d1b15c4dd1b0ad681327a4408ee8d3523fa5934b",
+      "first_s": 9.235,
+      "total_s": 18.435,
+      "finish": "stop",
+      "usage": {
+        "prompt_tokens": 422,
+        "completion_tokens": 17,
+        "total_tokens": 439,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "timings": {
+        "prompt_n": 422,
+        "cache_n": 0,
+        "predicted_n": 17,
+        "prompt_per_second": 45.743859311969224,
+        "predicted_per_second": 1.8478473942438012,
+        "predicted_ms": 9199.893916,
+        "prompt_ms": 9225.281958
+      },
+      "reply": "PINE-18, LIME-63, ELM-29",
+      "ok": true,
+      "elapsed_s": 18.435
+    },
+    {
+      "case": "log",
+      "model": "qwen4-35b-a3b-3bit",
+      "rows": 1000,
+      "expected": "PINE-18,LIME-63,ELM-29",
+      "prompt_sha256": "a2306a8e98b53c36e023742ff6c99bf14aa8b21c2a068e8a32b118ba2c93edc6",
+      "first_s": 38.263,
+      "total_s": 47.885,
+      "finish": "stop",
+      "usage": {
+        "prompt_tokens": 4062,
+        "completion_tokens": 17,
+        "total_tokens": 4079,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "timings": {
+        "prompt_n": 4062,
+        "cache_n": 0,
+        "predicted_n": 17,
+        "prompt_per_second": 106.2711974650476,
+        "predicted_per_second": 1.767354460294928,
+        "predicted_ms": 9618.896708,
+        "prompt_ms": 38222.962542
+      },
+      "reply": "PINE-18, LIME-63, ELM-29",
+      "ok": true,
+      "elapsed_s": 47.886
+    },
+    {
+      "case": "log",
+      "model": "qwen4-35b-a3b-3bit",
+      "rows": 16350,
+      "expected": "PINE-18,LIME-63,ELM-29",
+      "prompt_sha256": "54cfccb565abd257d8dffd597604ca7b3ab099702987fc12bcb3528178afb897",
+      "first_s": 876.645,
+      "total_s": 887.482,
+      "finish": "stop",
+      "usage": {
+        "prompt_tokens": 65462,
+        "completion_tokens": 17,
+        "total_tokens": 65479,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "timings": {
+        "prompt_n": 65462,
+        "cache_n": 0,
+        "predicted_n": 17,
+        "prompt_per_second": 74.69199646086865,
+        "predicted_per_second": 1.5479072337359185,
+        "predicted_ms": 10982.570292,
+        "prompt_ms": 876425.897041
+      },
+      "reply": "PINE-18, LIME-63, ELM-29",
+      "ok": true,
+      "elapsed_s": 887.485
+    }
+  ]
+}

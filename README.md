@@ -7,6 +7,9 @@ API keeps its existing model identifier for client compatibility.
 
 The [native Qwen4 integration](docs/native-qwen4.md) adds Qwen4-35B-A3B to the
 StreamOE model menu and OpenAI-compatible API on Apple Silicon.
+On the 8 GB MacBook Air M2 it recovered three markers from 65,462 input
+tokens in 14 min 47 s, peaking at 5.30 GiB. The short response benchmark
+generated 2.01 tokens/s on native Qwen4 and 7.57 tokens/s on native Qwen3.6.
 
 The [earlier Qwen4 comparison on the 8 GB MacBook Air M2](docs/qwen4-macbook-air-m2.md)
 uses a separate text-only server. It includes a reproducible installation and
