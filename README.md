@@ -5,6 +5,12 @@
 StreamOE Lab is the name of this experimental StreamOE fork. The deployed
 API keeps its existing model identifier for client compatibility.
 
+The [Qwen4 comparison on the 8 GB MacBook Air M2](docs/qwen4-macbook-air-m2.md)
+uses a separate text-only server. It includes a reproducible installation and
+tests for streamed replies, tool results and retrieval from long logs. Qwen4
+found all three codes near the 65,536-token limit in 22 min 12 s. Qwen3.6
+finished in 14 min 11 s and remains the active LAN model.
+
 **Business use.** The current combined tree contains changes under
 PolyForm Noncommercial 1.0.0. Running it for ordinary commercial operations,
 including an internal company workflow, requires separate permission from

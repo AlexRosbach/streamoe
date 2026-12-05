@@ -1,0 +1,206 @@
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 4de6e71..47d5638 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -24,6 +24,12 @@
+ 
+ #include "ggml.h"
+ #include "ggml-cpp.h"
++#if defined(__APPLE__)
++#include <fcntl.h>
++#include <sys/param.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#endif
+ 
+ #include <algorithm>
+ #include <cassert>
+@@ -2154,6 +2160,39 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         }
+     }
+ 
++    // Keep an independent no-cache reader only for unmodified, file-backed experts.
++#if defined(__APPLE__)
++    const char * ssd = getenv("LLAMA_MAC_SSD_EXPERTS");
++    if (ml.use_mmap && ssd && strcmp(ssd, "1") == 0) {
++        std::vector<std::shared_ptr<FILE>> readers(ml.files.size());
++        for (size_t i = 0; i < ml.files.size(); ++i) {
++            const int original = ml.files[i]->file_id();
++            char path[MAXPATHLEN];
++            if (fcntl(original, F_GETPATH, path) < 0) { continue; }
++            const int fd = open(path, O_RDONLY | O_CLOEXEC);
++            if (fd < 0) { continue; }
++            struct stat a, b;
++            if (fstat(original, &a) || fstat(fd, &b) || a.st_dev != b.st_dev || a.st_ino != b.st_ino ||
++                    !S_ISREG(b.st_mode) || fcntl(fd, F_NOCACHE, 1) < 0) {
++                close(fd);
++                continue;
++            }
++            FILE * handle = fdopen(fd, "rb");
++            if (handle) { readers[i] = std::shared_ptr<FILE>(handle, fclose); }
++            else { close(fd); }
++        }
++        for (const auto & [name, tensor] : tensors_by_name) {
++            if (name.find("_exps.weight") == std::string::npos) { continue; }
++            const auto * src = ml.get_weight(name.c_str());
++            if (!src || !readers.at(src->idx) || !tensor->data) { continue; }
++            const auto * mapped = static_cast<const uint8_t *>(ml.mappings.at(src->idx)->addr());
++            if (tensor->data == mapped + src->offs) {
++                ssd_experts.emplace(tensor, ssd_expert_source{readers[src->idx], src->offs});
++            }
++        }
++        LLAMA_LOG_INFO("%s: direct SSD sources for %zu expert tensors\n", __func__, ssd_experts.size());
++    }
++#endif
+     if (use_mmap_buffer) {
+         for (auto & mapping : ml.mappings) {
+             pimpl->mappings.emplace_back(std::move(mapping));
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 768e513..81b0861 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -996,6 +996,13 @@ struct llama_model {
+ 
+     // for quantize-stats only
+     std::vector<std::pair<std::string, struct ggml_tensor *>> tensors_by_name;
++#if defined(__APPLE__)
++    struct ssd_expert_source {
++        std::shared_ptr<FILE> file;
++        size_t offset;
++    };
++    std::unordered_map<const ggml_tensor *, ssd_expert_source> ssd_experts;
++#endif
+ 
+     // for keeping track of associated LoRA adapters
+     std::unordered_set<llama_adapter_lora *> loras;
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index db30860..031d7e4 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -16,6 +16,11 @@
+ #include <stdexcept>
+ #include <unordered_map>
+ #include <vector>
++#if defined(__APPLE__)
++#include <cerrno>
++#include <dispatch/dispatch.h>
++#include <unistd.h>
++#endif
+ 
+ namespace {
+ 
+@@ -410,9 +415,72 @@ struct llama_moe_cache::impl {
+ 
+     // views used by copy_experts
+     ggml_context_ptr ctx_views;
++#if defined(__APPLE__)
++    decltype(llama_model::ssd_experts) ssd_sources;
++    struct ssd_read {
++        int fd;
++        off_t offset;
++        size_t bytes;
++        uint8_t * destination;
++        bool ok = false;
++    };
++    std::vector<ssd_read> ssd_reads;
++    std::vector<uint8_t> ssd_staging;
++    std::vector<size_t> ssd_starts;
++    uint64_t ssd_bytes = 0;
++    uint64_t ssd_fills = 0;
++
++    // Demand-read the current token's experts. Large batches use the normal scheduler.
++    bool read_ssd_experts(const std::vector<ggml_tensor *> & experts) {
++        if (ssd_sources.empty() || fills.empty()) { return false; }
++        size_t bytes = 0;
++        ssd_starts.clear();
++        for (const auto * w : experts) {
++            if (!ssd_sources.count(w)) { return false; }
++            ssd_starts.push_back(bytes);
++            if (w->nb[2] > ((64u << 20) - bytes) / fills.size()) { return false; }
++            bytes += w->nb[2] * fills.size();
++        }
++        ssd_staging.resize(bytes);
++        ssd_reads.clear();
++        for (size_t ip = 0; ip < experts.size(); ++ip) {
++            const auto * w = experts[ip];
++            const auto & src = ssd_sources.at(w);
++            for (size_t i = 0; i < fills.size(); ++i) {
++                ssd_reads.push_back({fileno(src.file.get()), off_t(src.offset + fills[i].expert*w->nb[2]),
++                                     w->nb[2], ssd_staging.data() + ssd_starts[ip] + i*w->nb[2]});
++            }
++        }
++        const size_t lanes = std::min<size_t>(4, ssd_reads.size());
++        dispatch_apply_f(lanes, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), this,
++            [](void * opaque, size_t lane) {
++                auto & reads = static_cast<impl *>(opaque)->ssd_reads;
++                for (size_t j = lane; j < reads.size(); j += std::min<size_t>(4, reads.size())) {
++                    auto & r = reads[j];
++                    size_t got = 0;
++                    while (got < r.bytes) {
++                        const ssize_t n = pread(r.fd, r.destination + got, r.bytes - got, r.offset + got);
++                        if (n < 0 && errno == EINTR) { continue; }
++                        if (n <= 0) { break; }
++                        got += size_t(n);
++                    }
++                    r.ok = got == r.bytes;
++                }
++            });
++        if (!std::all_of(ssd_reads.begin(), ssd_reads.end(), [](const ssd_read & r) { return r.ok; })) {
++            return false;
++        }
++        ssd_bytes += bytes;
++        ssd_fills += fills.size();
++        return true;
++    }
++#endif
+ 
+     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
+             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
++#if defined(__APPLE__)
++        ssd_sources = model.ssd_experts;
++#endif
+         for (size_t i = 0; i < backends.size(); ++i) {
+             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
+             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+@@ -773,6 +841,12 @@ struct llama_moe_cache::impl {
+     }
+ 
+     ~impl() {
++#if defined(__APPLE__)
++        if (!ssd_sources.empty()) {
++            LLAMA_LOG_INFO("%s: direct SSD reads filled %llu experts, %.2f MiB\n", __func__,
++                           (unsigned long long) ssd_fills, ssd_bytes/1048576.0);
++        }
++#endif
+         log_stats();
+         if (trace != nullptr) {
+             fclose(trace);
+@@ -934,6 +1008,9 @@ struct llama_moe_cache::impl {
+         }
+ 
+         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
++#if defined(__APPLE__)
++        const bool direct = n_tokens == 1 && read_ssd_experts(l.experts);
++#endif
+         size_t bytes = 0;
+         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+             const ggml_tensor * w    = l.experts[ip];
+@@ -944,7 +1021,17 @@ struct llama_moe_cache::impl {
+                 while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
+                     n++;
+                 }
+-                ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + fills[i].expert*expert_size, fills[i].slot*expert_size, n*expert_size);
++#if defined(__APPLE__)
++                if (direct) {
++                    // This copy completes before another layer reuses the staging buffer.
++                    ggml_backend_tensor_set(bank, ssd_staging.data() + ssd_starts[ip] + i*expert_size,
++                                            fills[i].slot*expert_size, n*expert_size);
++                } else
++#endif
++                {
++                    ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + fills[i].expert*expert_size,
++                                                  fills[i].slot*expert_size, n*expert_size);
++                }
+                 bytes += n*expert_size;
+                 for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                     if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
