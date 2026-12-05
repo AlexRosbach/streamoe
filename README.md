@@ -5,7 +5,10 @@
 StreamOE Lab is the name of this experimental StreamOE fork. The deployed
 API keeps its existing model identifier for client compatibility.
 
-The [Qwen4 comparison on the 8 GB MacBook Air M2](docs/qwen4-macbook-air-m2.md)
+The [native Qwen4 integration](docs/native-qwen4.md) adds Qwen4-35B-A3B to the
+StreamOE model menu and OpenAI-compatible API on Apple Silicon.
+
+The [earlier Qwen4 comparison on the 8 GB MacBook Air M2](docs/qwen4-macbook-air-m2.md)
 uses a separate text-only server. It includes a reproducible installation and
 tests for streamed replies, tool results and retrieval from long logs. Qwen4
 found all three codes near the 65,536-token limit in 22 min 12 s. Qwen3.6

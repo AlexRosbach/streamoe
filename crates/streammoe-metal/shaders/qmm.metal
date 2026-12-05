@@ -93,3 +93,8 @@ instantiate_kernel(
 instantiate_kernel(
     "affine_gather_qmm_rhs_float_gs_32_b_3_t_true",
     affine_gather_qmm_rhs, float, 32, 3, 32, 32, 32, 2, 2, true, bfloat16_t)
+
+// Qwen4 uses the same packed layout with one affine group per 64 weights.
+instantiate_kernel(
+    "affine_gather_qmm_rhs_float_gs_64_b_3_t_true",
+    affine_gather_qmm_rhs, float, 64, 3, 32, 32, 32, 2, 2, true, bfloat16_t)

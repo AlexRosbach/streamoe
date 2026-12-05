@@ -3,6 +3,7 @@ import os
 import re
 from pathlib import Path
 from jinja2 import Environment
+from jinja2.ext import Extension
 import threading
 import time
 import urllib.request
@@ -11,12 +12,17 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MODEL = "qwen3.6-35b-a3b-4bit"
-MODELS = tuple(dict.fromkeys([MODEL, *(name.strip() for name in
-    os.environ.get("STREAMOE_MODEL_ALIASES", "").split(",") if name.strip())]))
+registry = os.environ.get("STREAMOE_MODEL_REGISTRY")
+NATIVE = json.loads(Path(registry).read_text()) if registry else {}
+ALIASES = [name.strip() for name in os.environ.get("STREAMOE_MODEL_ALIASES","").split(",") if name.strip()]
+MODELS = tuple(dict.fromkeys([MODEL, *ALIASES, *NATIVE]))
 ENGINE = os.environ.get("STREAMOE_ENGINE", "http://127.0.0.1:8077/chat")
 CONTEXT = int(os.environ.get("STREAMOE_CONTEXT", "32768"))
 ENGINE_TIMEOUT = int(os.environ.get("STREAMOE_ENGINE_TIMEOUT", "1200"))
 LOCK = threading.Lock()
+# Most clients use short deadlines. Slow clients can opt into a longer queue.
+DEFAULT_QUEUE_WAIT = 180
+MAX_QUEUE_WAIT = 900
 # Only the most recent tool turn can still own the engine's single checkpoint.
 # Protected by LOCK. Bind continuation to an opaque ID issued to this client.
 LAST_CALLS = {}
@@ -27,6 +33,21 @@ env.globals["raise_exception"] = template_error
 template_path = Path(os.environ.get("STREAMOE_TEMPLATE",
                      Path.home() / "models/qwen3-6-35b-a3b/mlx-4bit/chat_template.jinja"))
 TEMPLATE = env.from_string(template_path.read_text(encoding="utf-8"))
+
+
+class GenerationBlock(Extension):
+    """Render the Transformers assistant-mask block when producing an inference prompt."""
+    tags = {"generation"}
+
+    def parse(self, parser):
+        next(parser.stream)
+        return parser.parse_statements(["name:endgeneration"], drop_needle=True)
+
+
+model_env = Environment(extensions=[GenerationBlock], trim_blocks=True, lstrip_blocks=True)
+model_env.globals["raise_exception"] = template_error
+TEMPLATES = {name:model_env.from_string(Path(record["template"]).read_text(encoding="utf-8"))
+             for name,record in NATIVE.items() if record.get("template")}
 CALL = re.compile(r"<tool_call>\s*<function=([\w.-]+)>\s*(.*?)\s*</function>\s*</tool_call>", re.S)
 PARAM = re.compile(r"<parameter=([\w.-]+)>\r?\n?(.*?)\r?\n?</parameter>", re.S)
 
@@ -97,7 +118,7 @@ def schema_validator(schema):
 
 def parse_request(body, schema=None):
     if not isinstance(body, dict) or body.get("model") not in MODELS:
-        raise ValueError(f"Select model {MODEL}.")
+        raise ValueError("Select an available model ID from GET /v1/models.")
     if body.get("n", 1) != 1:
         raise ValueError("This provider supports one response.")
     choice = body.get("tool_choice", "auto")
@@ -138,6 +159,8 @@ def parse_request(body, schema=None):
         if not isinstance(content, str):
             raise ValueError("Only text content is supported.")
         history.append({"role": "system" if role == "developer" else role, "content": content})
+        if role == "tool" and isinstance(message.get("tool_call_id"), str):
+            history[-1]["tool_call_id"] = message["tool_call_id"]
         if message.get("tool_calls"):
             if role != "assistant" or not isinstance(message["tool_calls"], list):
                 raise ValueError("Invalid tool call history.")
@@ -148,7 +171,10 @@ def parse_request(body, schema=None):
                     arguments = json.loads(function["arguments"])
                     if not isinstance(arguments, dict) or not isinstance(function["name"], str):
                         raise ValueError("Invalid function.")
-                    calls.append({"function": {"name": function["name"], "arguments": arguments}})
+                    parsed_call = {"function": {"name": function["name"], "arguments": arguments}}
+                    if isinstance(call.get("id"), str):
+                        parsed_call["id"] = call["id"]
+                    calls.append(parsed_call)
                 except (KeyError, TypeError, ValueError):
                     raise ValueError("Invalid historical function call.")
             history[-1]["tool_calls"] = calls
@@ -168,23 +194,30 @@ def parse_request(body, schema=None):
     max_tokens = body.get("max_completion_tokens", body.get("max_tokens"))
     if max_tokens is None:
         max_tokens = 512
-    if type(max_tokens) is not int or not 1 <= max_tokens < CONTEXT:
-        raise ValueError(f"max_tokens must be between 1 and {CONTEXT-1}.")
+    context = NATIVE.get(body["model"], {}).get("context", CONTEXT)
+    if type(max_tokens) is not int or not 1 <= max_tokens < context:
+        raise ValueError(f"max_tokens must be between 1 and {context-1}.")
     request = {"max_tokens": max_tokens, "think": False}
     # A client opts in with an opaque conversation key. Exact token matching
     # and the single checkpoint are handled by the engine, including edits.
     cache_key = body.get("prompt_cache_key")
     if cache_key is not None and (not isinstance(cache_key, str) or not 1 <= len(cache_key) <= 96):
         raise ValueError("prompt_cache_key must be a string of 1 to 96 characters.")
-    if cache_key or tools or any(m["role"] == "tool" or "tool_calls" in m for m in history):
+    if body["model"] in TEMPLATES or cache_key or tools or any(m["role"] == "tool" or "tool_calls" in m for m in history):
+        instruction = ""
+        if body["model"] in TEMPLATES and tools:
+            instruction = ("When a requested action or lookup needs an available tool, emit its XML tool call "
+                           "and wait for the real tool result. Never simulate a tool response. "
+                           "Answer directly when no tool is needed.")
         if required:
-            instruction = "You must call one of the supplied functions to answer this turn."
+            instruction = (instruction + " You must call one of the supplied functions to answer this turn.").strip()
+        if instruction:
             if history[0]["role"] == "system":
                 history[0]["content"] += "\n" + instruction
             else:
                 history.insert(0, {"role": "system", "content": instruction})
-        request["rendered_prompt"] = TEMPLATE.render(
-            messages=history, tools=tools, add_generation_prompt=True, enable_thinking=False,
+        request["rendered_prompt"] = TEMPLATES.get(body["model"], TEMPLATE).render(
+            messages=history, tools=tools, add_generation_prompt=True, enable_thinking=False, reasoning_effort="off",
         )
         if cache_key:
             request["cache_session"] = "conversation:" + cache_key
@@ -197,6 +230,43 @@ def parse_request(body, schema=None):
                 raise ValueError(f"Invalid {field}.")
             request[field] = value
     return request, tools, required
+
+
+def queue_wait_seconds(preferences):
+    for header in preferences:
+        for preference in header.split(","):
+            match = re.fullmatch(r"wait\s*=\s*([0-9]{1,9})", preference.strip(), re.I)
+            if match:
+                return min(int(match.group(1)), MAX_QUEUE_WAIT)
+    return DEFAULT_QUEUE_WAIT
+
+
+def activate_native(name):
+    if not NATIVE:
+        return
+    target = name if name in NATIVE else MODEL
+    info_url = urllib.parse.urljoin(ENGINE, "info")
+
+    def active():
+        with UPSTREAM.open(info_url, timeout=5) as response:
+            return json.load(response)["info"].get("api_model")
+
+    if active() == target:
+        return
+    change = urllib.request.Request(urllib.parse.urljoin(ENGINE, "model"), data=json.dumps(target).encode(),
+                                    headers={"Content-Type":"application/json"})
+    with UPSTREAM.open(change, timeout=180) as response:
+        json.load(response)
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        try:
+            if active() == target:
+                LAST_CALLS.clear()
+                return
+        except (OSError, ValueError):
+            pass
+        time.sleep(0.35)
+    raise OSError(f"Native model {target} did not become ready.")
 
 
 def events(response):
@@ -234,7 +304,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.error(503, "Engine status is temporarily unavailable.")
         elif path == "/v1/models":
             self.json_reply(200, {"object": "list", "data": [
-                {"id": name, "object": "model", "created": 0, "owned_by": "streamoe"} for name in MODELS
+                {"id": name, "object": "model", "created": 0, "owned_by": "streamoe",
+                 "context_length": NATIVE.get(name, {}).get("context", CONTEXT)} for name in MODELS
             ]})
         else:
             self.error(404, "Unknown endpoint.")
@@ -255,7 +326,8 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, UnicodeError) as exc:
             return self.error(400, str(exc))
 
-        if not LOCK.acquire(timeout=180):
+        wait_seconds = queue_wait_seconds(self.headers.get_all("Prefer", []))
+        if not LOCK.acquire(timeout=wait_seconds):
             return self.error(503, "StreamOE is busy.")
         started = False
         streaming = body.get("stream") is True
@@ -269,6 +341,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
 
         try:
+            activate_native(body["model"])
             if "rendered_prompt" in request and "cache_session" not in request:
                 latest = next((msg for msg in reversed(body["messages"])
                                if msg.get("role") == "assistant"), {})
@@ -280,7 +353,8 @@ class Handler(BaseHTTPRequestHandler):
                 ENGINE, data=json.dumps(request).encode(),
                 headers={"Content-Type": "application/json"}, method="POST",
             )
-            with UPSTREAM.open(upstream, timeout=ENGINE_TIMEOUT) as response:
+            timeout = NATIVE.get(body["model"], {}).get("timeout", ENGINE_TIMEOUT)
+            with UPSTREAM.open(upstream, timeout=timeout) as response:
                 pieces = []
                 prefill_secs = None
                 for event, data in events(response):

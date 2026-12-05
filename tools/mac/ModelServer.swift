@@ -11,6 +11,7 @@ struct ChatLine: Identifiable {
 
 struct EngineStatus: Decodable {
     struct Info: Decodable {
+        let model: String?
         let n_ctx: Int
         let cap_gib: Double?
         let precision: Int
@@ -114,12 +115,16 @@ struct ModelServer {
         return try JSONDecoder().decode(type, from: data)
     }
 
-    func modelID() async throws -> String {
-        struct Entry: Decodable { let id: String }
+    struct Entry: Decodable {
+        let id: String
+        let context_length: Int?
+    }
+
+    func availableModels() async throws -> [Entry] {
         struct Models: Decodable { let data: [Entry] }
         let models = try await get("models", as: Models.self)
-        guard let id = models.data.first?.id else { throw ServerError(message: "Kein Modell geladen.") }
-        return id
+        guard !models.data.isEmpty else { throw ServerError(message: "Kein Modell verfügbar.") }
+        return models.data
     }
 
     func status() async throws -> EngineStatus { try await get("streamoe/status", as: EngineStatus.self) }
@@ -150,10 +155,10 @@ struct ModelServer {
         var request = URLRequest(url: base.appendingPathComponent("chat/completions"))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = 1200
+        request.timeoutInterval = model.hasPrefix("qwen4-") ? 5400 : 1200
         request.httpBody = try JSONSerialization.data(withJSONObject: [
             "model": model, "messages": history.map { ["role": $0.role, "content": $0.text] },
-            "prompt_cache_key": key, "stream": true, "max_tokens": limit
+            "prompt_cache_key": key, "stream": true, "stream_options": ["include_usage": true], "max_tokens": limit
         ])
         let (bytes, response) = try await URLSession.shared.bytes(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {

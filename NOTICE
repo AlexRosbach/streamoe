@@ -71,3 +71,9 @@ and its benchmark additions are provided under PolyForm Noncommercial
 retain their original terms. The app uses Apple's system frameworks.
 Model weights are distributed separately. This fork includes no code
 from Ollama, AiiStream or TurboFieldfare.
+
+The native Qwen4 PLE reader uses the IQ4_NL quantization levels from
+GGML. Its MIT copyright notice and license are reproduced in
+tools/chat/patches/LICENSE-llama.cpp. The converter fetches the
+weights and chat template separately. See docs/native-qwen4.md for
+the revisions and their model licenses.

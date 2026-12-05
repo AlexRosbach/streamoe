@@ -1092,6 +1092,7 @@ fn open_chat(args: &[String]) -> Chat {
     let id = |s: &str| tok.token_to_id(s).expect(s) as i32;
     let info = json!({
         "model": ctx.model_name(),
+        "api_model": std::env::var("STREAMOE_ACTIVE_MODEL").ok(),
         "cap_gib": cap,
         "n_ctx": n_ctx,
         "kv_format": format!("{kv:?}"),
@@ -1257,6 +1258,29 @@ fn main() {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
             let path = target.split('?').next().unwrap_or("");
+            if method == "POST" && path == "/model" {
+                if !stream.peer_addr().is_ok_and(|addr| addr.ip().is_loopback()) {
+                    respond(&mut stream, "403 Forbidden", "text/plain", "Local model control only.");
+                    continue;
+                }
+                let id = serde_json::from_slice::<String>(&body).unwrap_or_default();
+                let Some(mut cmd) = registered_model_command(&id) else {
+                    respond(&mut stream, "404 Not Found", "text/plain", "Unknown native model.");
+                    continue;
+                };
+                if std::env::var("STREAMOE_ACTIVE_MODEL").as_deref() == Ok(id.as_str()) {
+                    json_ok(&mut stream, json!({"active": id}));
+                    continue;
+                }
+                json_ok(&mut stream, json!({"switching": id}));
+                drop(stream);
+                use std::os::unix::process::CommandExt;
+                // This executes on the model thread between turns. exec drops
+                // the old Metal allocations before the new process opens any.
+                let err = cmd.exec();
+                eprintln!("[chat] could not activate {id}: {err}");
+                continue;
+            }
             if method == "GET" && path == "/info" {
                 json_ok(&mut stream, residency_status(resident.as_ref(), &info, managed, keep, idle));
                 continue;
@@ -1415,6 +1439,20 @@ fn main() {
             chat.step(&mut turns, &mut multi);
         }
     }
+}
+
+/// The request selects only an ID. The owner supplies executable paths and
+/// arguments in a local registry outside the HTTP interface.
+fn registered_model_command(id: &str) -> Option<std::process::Command> {
+    let path = std::env::var_os("STREAMOE_MODEL_REGISTRY")?;
+    let registry: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let entry = registry.as_object()?.get(id)?;
+    let program = std::path::Path::new(entry["program"].as_str()?);
+    if !program.is_absolute() || !program.is_file() { return None; }
+    let args: Option<Vec<&str>> = entry["args"].as_array()?.iter().map(Value::as_str).collect();
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args?).env("STREAMOE_ACTIVE_MODEL", id);
+    Some(cmd)
 }
 
 /// Replace this process with the same command line at `--precision

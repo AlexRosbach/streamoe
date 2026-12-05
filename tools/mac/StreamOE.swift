@@ -12,6 +12,8 @@ enum Page: String, CaseIterable {
     @Published var page = Page.chat
     @Published var address = UserDefaults.standard.string(forKey: "apiAddress") ?? ModelServer.installedAddress
     @Published var model = ""
+    @Published var models: [String] = []
+    @Published var contexts: [String: Int] = [:]
     @Published var status: EngineStatus?
     @Published var lines: [ChatLine] = []
     @Published var draft = ""
@@ -35,16 +37,22 @@ enum Page: String, CaseIterable {
         let value = address
         do {
             let server = try ModelServer(value)
-            let id = try await server.modelID()
+            let entries = try await server.availableModels()
+            let ids = entries.map(\.id)
             let engine = try? await server.status()
             guard value == address else { return }
-            model = id
+            models = ids
+            contexts = entries.reduce(into: [:]) { $0[$1.id] = $1.context_length }
+            if !ids.contains(model) {
+                let saved = UserDefaults.standard.string(forKey: "chatModel@" + value)
+                model = saved.flatMap { ids.contains($0) ? $0 : nil } ?? ids[0]
+            }
             status = engine
             keepLoaded = engine?.keep_loaded ?? true
             notice = engine == nil ? "Modell erreichbar. Laufzeitdaten derzeit nicht verfügbar." : nil
         } catch {
             guard value == address else { return }
-            model = ""; status = nil; notice = error.localizedDescription
+            model = ""; models = []; status = nil; notice = error.localizedDescription
         }
     }
 
@@ -61,6 +69,14 @@ enum Page: String, CaseIterable {
     func clear() {
         guard !running else { return }
         history = []; lines = []; draft = ""; key = UUID().uuidString; usedTokens = 0; notice = nil
+    }
+
+    func selectModel(_ id: String) {
+        guard !running, !checking, models.contains(id), id != model else { return }
+        model = id
+        key = UUID().uuidString
+        usedTokens = 0
+        UserDefaults.standard.set(id, forKey: "chatModel@" + address)
     }
 
     func send() {
@@ -88,6 +104,7 @@ enum Page: String, CaseIterable {
                 let last = lines.count - 1
                 lines[last].complete = true
                 history = messages + [lines[last]]
+                status = try? await server.status()
             } catch {
                 notice = Task.isCancelled ? "Anfrage abgebrochen." : error.localizedDescription
                 if lines.last?.text.isEmpty == true { lines.removeLast(2) }
@@ -114,13 +131,13 @@ enum Page: String, CaseIterable {
             try await LocalService.change(running: desired)
             if desired {
                 for _ in 0..<20 {
-                    if (try? await ModelServer(address).modelID()) != nil { break }
+                    if (try? await ModelServer(address).availableModels()) != nil { break }
                     try await Task.sleep(nanoseconds: 500_000_000)
                 }
             }
             checking = false
             if desired { await refresh() }
-            else { status = nil; model = ""; notice = "Modellserver angehalten." }
+            else { status = nil; model = ""; models = []; notice = "Modellserver angehalten." }
         } catch { checking = false; notice = error.localizedDescription }
     }
 }
@@ -188,9 +205,15 @@ struct MainWindow: View {
     var chat: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text(s.model.isEmpty ? "Kein Modell verbunden" : s.displayModel).lineLimit(1)
+                if s.models.count > 1 {
+                    Picker("Modell", selection: Binding(get: { s.model }, set: s.selectModel)) {
+                        ForEach(s.models, id: \.self) { Text($0).tag($0) }
+                    }.fixedSize().disabled(s.running || s.checking)
+                } else {
+                    Text(s.model.isEmpty ? "Kein Modell verbunden" : s.displayModel).lineLimit(1)
+                }
                 Spacer()
-                if let n = s.status?.info.n_ctx { Text("Kontext \(s.usedTokens) / \(n)").monospacedDigit() }
+                if let n = s.contexts[s.model] ?? s.status?.info.n_ctx { Text("Kontext \(s.usedTokens) / \(n)").monospacedDigit() }
             }.font(.caption).foregroundStyle(.secondary)
             Divider()
             ScrollViewReader { reader in
@@ -236,6 +259,7 @@ struct MainWindow: View {
             }
             Section("Laufzeit") {
                 if let x = s.status {
+                    if let name = x.info.model { LabeledContent("Aktive Engine", value: name) }
                     if let loaded = x.loaded { LabeledContent("Modell", value: loaded ? "Geladen" : "Bei Bedarf") }
                     LabeledContent("Kontextfenster", value: "\(x.info.n_ctx) Tokens")
                     LabeledContent("Experten", value: "\(x.info.precision) Bit")

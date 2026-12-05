@@ -499,9 +499,9 @@ pub const RMS_NORM_EPS: f32 = 1e-5;
 /// 64 for every MLX build so far, 32 for Qwen3.8-Flash-Next (its MLX
 /// 4-bit build uses `group_size = 32`). Scales and biases are
 /// `[out_dim, in_dim / GROUP_SIZE]` bf16.
-#[cfg(not(feature = "model-qwen3-8-flash-next"))]
+#[cfg(any(not(feature = "model-qwen3-8-flash-next"), feature = "model-qwen4-35b-a3b"))]
 pub const GROUP_SIZE: usize = 64;
-#[cfg(feature = "model-qwen3-8-flash-next")]
+#[cfg(all(feature = "model-qwen3-8-flash-next", not(feature = "model-qwen4-35b-a3b")))]
 pub const GROUP_SIZE: usize = 32;
 /// Quantization group size of 8-bit weights (the MoE router gate and
 /// `shared_expert_gate`). 64 for every variant; differs from
@@ -845,7 +845,7 @@ pub const VARIANT: Variant = Variant {
 /// `num_attn_heads * head_dim` (6144) is not a multiple of
 /// `hidden_dim` (2560); that static check is skipped for this variant.
 #[cfg(all(feature = "model-qwen3-8-flash-next", not(feature = "model-qwen3-8-flash-next-tiny")))]
-pub const VARIANT: Variant = Variant {
+const Q38_PREVIEW: Variant = Variant {
     name: "Qwen3.8-Flash-Next-4bit",
     hidden_dim: 2560,
     num_layers: 48,
@@ -891,6 +891,26 @@ pub const VARIANT: Variant = Variant {
     yarn_mscale: 1.0,
     yarn_mscale_all_dim: 1.0,
 };
+
+#[cfg(all(feature = "model-qwen3-8-flash-next", not(any(feature = "model-qwen4-35b-a3b", feature = "model-qwen3-8-flash-next-tiny"))))]
+pub const VARIANT: Variant = Q38_PREVIEW;
+
+#[cfg(all(feature = "model-qwen4-35b-a3b", not(feature = "model-qwen3-8-flash-next-tiny")))]
+pub const VARIANT: Variant = Variant {
+    name: "Qwen4-35B-A3B",
+    hidden_dim: 2048,
+    num_layers: 40,
+    num_attn_heads: 16,
+    num_experts: 256,
+    num_experts_per_tok: 8,
+    moe_intermediate: 512,
+    shared_intermediate: 512,
+    linear_num_v_heads: 32,
+    ..Q38_PREVIEW
+};
+
+#[cfg(all(feature = "model-qwen4-35b-a3b", feature = "model-qwen3-8-flash-next-tiny"))]
+compile_error!("Build the Qwen4 release and preview test fixture separately.");
 
 /// Test only (`model-qwen3-8-flash-next-tiny`, which turns on
 /// `model-qwen3-8-flash-next` too): Qwen3.8-Flash-Next at the tiny
@@ -1254,9 +1274,9 @@ mod tests {
         assert_eq!(group_size_for_bits(8), GROUP_SIZE_8BIT);
         assert_eq!(group_size_for_bits(4), GROUP_SIZE);
         assert_eq!(group_size_for_bits(3), GROUP_SIZE);
-        #[cfg(not(feature = "model-qwen3-8-flash-next"))]
+        #[cfg(any(not(feature = "model-qwen3-8-flash-next"), feature = "model-qwen4-35b-a3b"))]
         assert_eq!(GROUP_SIZE, 64);
-        #[cfg(feature = "model-qwen3-8-flash-next")]
+        #[cfg(all(feature = "model-qwen3-8-flash-next", not(feature = "model-qwen4-35b-a3b")))]
         assert_eq!(GROUP_SIZE, 32);
         assert_eq!(expert_bytes(2560, 640, 4, 64), 2_764_800);
         assert_eq!(expert_bytes(2560, 640, 4, 32), 3_072_000);

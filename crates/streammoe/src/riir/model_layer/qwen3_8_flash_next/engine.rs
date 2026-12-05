@@ -233,7 +233,7 @@ pub fn ngram_config() -> NgramConfig {
         make_ngram_vocab_size_divisible_by: NGRAM_VOCAB_DIVISIBLE_BY as u64,
         seed: NGRAM_SEED,
         // `text_config.eos_token_id`.
-        eos_token_id: VARIANT.eos_token_1 as i32,
+        eos_token_id: if cfg!(feature = "model-qwen4-35b-a3b") { 248044 } else { VARIANT.eos_token_1 as i32 },
         ple_layer_index: 0,
     }
 }

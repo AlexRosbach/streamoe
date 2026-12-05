@@ -16,7 +16,7 @@ use crate::riir::variants::{MROPE_SECTION, RMS_NORM_EPS, ROPE_THETA, VARIANT};
 pub const HC_COUNT: usize = 4;
 /// Rank of the Gated Residual's input-mix gate (`hc_lowrank`).
 #[cfg(not(feature = "model-qwen3-8-flash-next-tiny"))]
-pub const HC_LOWRANK: usize = 320;
+pub const HC_LOWRANK: usize = VARIANT.hidden_dim / 8;
 /// Test-only tiny build (`model-qwen3-8-flash-next-tiny`): the
 /// `make_tiny.py --shapes engine` config. Every tiny value below
 /// follows it.
@@ -57,12 +57,14 @@ pub const NGRAM_SIZE: usize = 3;
 #[cfg(not(feature = "model-qwen3-8-flash-next-tiny"))]
 pub const HEADS_PER_NGRAM: usize = 8;
 #[cfg(not(feature = "model-qwen3-8-flash-next-tiny"))]
-pub const PLE_EMBED_DIM: usize = 2560;
+pub const PLE_EMBED_DIM: usize = VARIANT.hidden_dim;
 pub const PLE_CONV_KERNEL: usize = 4;
 #[cfg(not(feature = "model-qwen3-8-flash-next-tiny"))]
 pub const SPLIT_NGRAM_PARTS: usize = 128;
-#[cfg(not(feature = "model-qwen3-8-flash-next-tiny"))]
+#[cfg(not(any(feature = "model-qwen3-8-flash-next-tiny", feature = "model-qwen4-35b-a3b")))]
 pub const NGRAM_VOCAB_SIZE_BASE: usize = 20_000_000;
+#[cfg(feature = "model-qwen4-35b-a3b")]
+pub const NGRAM_VOCAB_SIZE_BASE: usize = 10_000_000;
 #[cfg(feature = "model-qwen3-8-flash-next-tiny")]
 pub const HEADS_PER_NGRAM: usize = 2;
 #[cfg(feature = "model-qwen3-8-flash-next-tiny")]
@@ -73,7 +75,7 @@ pub const SPLIT_NGRAM_PARTS: usize = 4;
 pub const NGRAM_VOCAB_SIZE_BASE: usize = 1000;
 /// `make_ngram_vocab_size_divisible_by` and `seed` (the released config
 /// leaves `seed` at its default, 1234).
-pub const NGRAM_VOCAB_DIVISIBLE_BY: usize = 128;
+pub const NGRAM_VOCAB_DIVISIBLE_BY: usize = if cfg!(feature = "model-qwen4-35b-a3b") { 512 } else { 128 };
 pub const NGRAM_SEED: u64 = 1234;
 
 /// QSA indexer (`indexer_n_heads`, `indexer_head_dim`,
@@ -94,7 +96,7 @@ pub const INDEXER_COMPRESS_RATIO: usize = 4;
 
 /// MLX quantization: everything 4-bit with group size 32, except the
 /// router (`mlp.gate`) and `mlp.shared_expert_gate`, 8-bit group 64.
-pub const QUANT_GROUP_SIZE: usize = 32;
+pub const QUANT_GROUP_SIZE: usize = crate::riir::variants::GROUP_SIZE;
 pub const ROUTER_BITS: usize = 8;
 pub const ROUTER_GROUP_SIZE: usize = 64;
 
@@ -203,8 +205,19 @@ impl Q38Config {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "model-qwen4-35b-a3b")]
+    #[test]
+    fn qwen4_release_dimensions() {
+        let c = Q38Config::REAL;
+        assert_eq!((c.hidden, c.num_layers, c.hc_lowrank, c.hc_hidden()), (2048, 40, 256, 8192));
+        assert_eq!((c.num_experts, c.top_k, c.linear_v_heads, c.attn_heads), (256, 8, 32, 16));
+        assert_eq!((QUANT_GROUP_SIZE, PLE_EMBED_DIM, NGRAM_VOCAB_SIZE_BASE), (64, 2048, 10_000_000));
+        let hash = super::super::ngram::NgramHasher::new(super::super::engine::ngram_config());
+        assert_eq!(hash.multipliers(), &[23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071]);
+    }
+
     /// The real config against `text_config` in the MLX `config.json`.
-    #[cfg(not(feature = "model-qwen3-8-flash-next-tiny"))]
+    #[cfg(not(any(feature = "model-qwen3-8-flash-next-tiny", feature = "model-qwen4-35b-a3b")))]
     #[test]
     fn real_config_matches_text_config() {
         let c = Q38Config::REAL;

@@ -548,6 +548,8 @@ impl Drop for AlignedBuf {
 /// they do not grow the page cache; only the row cache is resident.
 pub struct NgramTable {
     file: File,
+    data_offset: u64,
+    iq4_nl: bool,
     hdr: MfngHeader,
     cache: Mutex<RowCache>,
     cache_rows: usize,
@@ -571,8 +573,24 @@ impl NgramTable {
         let file = File::open(path)?;
         let mut head = vec![0u8; MFNG_HEADER_BYTES];
         file.read_exact_at(&mut head, 0)?;
+        // MFNQ carries the same hash constants as MFNG. Its row data is an
+        // existing IQ4_NL GGUF tensor, referenced by the converter, so a
+        // second copy of the large table is unnecessary on small SSDs.
+        let iq4_nl = &head[..4] == b"MFNQ";
+        if iq4_nl {
+            head[..4].copy_from_slice(&MFNG_MAGIC);
+        }
         let hdr = MfngHeader::parse(&head)?;
-        let want = hdr.header_bytes + hdr.n_rows * hdr.row_bytes as u64;
+        let (file, data_offset) = if iq4_nl {
+            if hdr.dim % 32 != 0 || hdr.row_bytes != hdr.dim / 32 * 18 || file.metadata()?.len() != MFNG_HEADER_BYTES as u64 {
+                return Err(NgramTableError::Format("invalid external IQ4_NL row layout".into()));
+            }
+            (File::open(path.with_file_name("ngram.iq4nl.gguf"))?, rd_u64(&head, 1136))
+        } else {
+            (file, hdr.header_bytes)
+        };
+        let want = hdr.n_rows.checked_mul(hdr.row_bytes as u64).and_then(|n| data_offset.checked_add(n))
+            .ok_or_else(|| NgramTableError::Format("n-gram file size overflow".into()))?;
         let len = file.metadata()?.len();
         if len != want {
             return Err(NgramTableError::Format(format!(
@@ -589,6 +607,8 @@ impl NgramTable {
         let cache_rows = cache_rows.max(1);
         Ok(Self {
             file,
+            iq4_nl,
+            data_offset,
             cache: Mutex::new(RowCache {
                 tags: vec![u64::MAX; cache_rows],
                 data: vec![0u8; cache_rows * hdr.row_bytes],
@@ -643,7 +663,7 @@ impl NgramTable {
     fn read_row(&self, row: u64, dst: &mut [u8], scratch: &mut AlignedBuf) -> std::io::Result<()> {
         use std::os::unix::fs::FileExt;
         let len = self.hdr.row_bytes as u64;
-        let off = self.hdr.header_bytes + row * len;
+        let off = self.data_offset + row * len;
         let start = off / BLOCK * BLOCK;
         let end = (off + len).div_ceil(BLOCK) * BLOCK;
         let span = (end - start) as usize;
@@ -743,10 +763,39 @@ impl NgramTable {
         let mut raw = vec![0u8; ids.len() * rb];
         self.rows(ids, &mut raw, pool)?;
         for (row, dst) in raw.chunks(rb).zip(out.chunks_mut(dim)) {
-            dequant_row(row, dim, self.hdr.group_size, dst);
+            if self.iq4_nl {
+                dequant_iq4_nl(row, dst);
+            } else {
+                dequant_row(row, dim, self.hdr.group_size, dst);
+            }
         }
         Ok(())
     }
+}
+
+/// GGML IQ4_NL stores one binary16 scale and 16 index bytes per 32 values.
+fn dequant_iq4_nl(row: &[u8], out: &mut [f32]) {
+    const LEVELS: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+    for (block, values) in row.chunks_exact(18).zip(out.chunks_exact_mut(32)) {
+        let scale = crate::riir::attn::kv_quant::f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        for (i, &packed) in block[2..].iter().enumerate() {
+            values[i] = scale * f32::from(LEVELS[(packed & 15) as usize]);
+            values[i + 16] = scale * f32::from(LEVELS[(packed >> 4) as usize]);
+        }
+    }
+}
+
+#[test]
+fn iq4_nl_row_uses_separate_nibble_halves_and_signed_scales() {
+    let mut row = [0xf8; 36];
+    row[..2].copy_from_slice(&0x3800_u16.to_le_bytes()); // +0.5
+    row[18..20].copy_from_slice(&0xbc00_u16.to_le_bytes()); // -1
+    let mut output = [0.0; 64];
+    dequant_iq4_nl(&row, &mut output);
+    assert_eq!(output[..16], [0.5; 16]);
+    assert_eq!(output[16..32], [56.5; 16]);
+    assert_eq!(output[32..48], [-1.0; 16]);
+    assert_eq!(output[48..], [-113.0; 16]);
 }
 
 impl Drop for NgramTable {

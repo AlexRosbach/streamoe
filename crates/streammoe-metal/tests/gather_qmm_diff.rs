@@ -65,9 +65,10 @@ fn gen_weights(
     out_dim: usize,
     in_dim: usize,
     gs: usize,
+    bits: usize,
 ) -> (Vec<u32>, Vec<u16>, Vec<u16>) {
     assert_eq!(in_dim % gs, 0, "in_dim must be a multiple of group_size {gs}");
-    let in_packed = in_dim / 8;
+    let in_packed = in_dim * bits / 32;
     let n_groups = in_dim / gs;
     let packed: Vec<u32> =
         (0..out_dim * in_packed).map(|_| rng.next_u64() as u32).collect();
@@ -91,8 +92,9 @@ fn cpu_gather_qmm(
     in_dim: usize,
     n_tokens: usize,
     gs: usize,
+    bits: usize,
 ) -> Vec<f32> {
-    let in_packed = in_dim / 8;
+    let in_packed = in_dim * bits / 32;
     let n_groups = in_dim / gs;
     let mut out = vec![0.0f32; n_tokens * out_dim];
     for t in 0..n_tokens {
@@ -100,12 +102,18 @@ fn cpu_gather_qmm(
         for r in 0..out_dim {
             let mut acc = 0.0f32;
             for k in 0..in_dim {
-                let word = packed[r * in_packed + k / 8];
-                let nibble = (word >> ((k % 8) * 4)) & 0xF;
+                let bit = k * bits;
+                let index = r * in_packed + bit / 32;
+                let shift = bit % 32;
+                let mut code = packed[index] >> shift;
+                if shift + bits > 32 {
+                    code |= packed[index + 1] << (32 - shift);
+                }
+                code &= (1 << bits) - 1;
                 let g = k / gs;
                 let scale = bf16_to_f32(scales[r * n_groups + g]);
                 let bias = bf16_to_f32(biases[r * n_groups + g]);
-                let w = nibble as f32 * scale + bias;
+                let w = code as f32 * scale + bias;
                 acc += w * x[t * in_dim + k];
             }
             out[t * out_dim + r] = acc;
@@ -182,12 +190,20 @@ fn run_gather_case_gs(
     label: &str,
     gs: u32,
 ) {
+    run_gather_case_bits(in_dim, out_dim, n_tokens, indices, seed, label, gs, 4)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_gather_case_bits(
+    in_dim: u32, out_dim: u32, n_tokens: u32, indices: &[u32],
+    seed: u64, label: &str, gs: u32, bits: u32,
+) {
     let mut rng = XorShift::new(seed);
     let n_experts =
         indices.iter().copied().max().unwrap_or(0) as usize + 1;
 
     let experts: Vec<(Vec<u32>, Vec<u16>, Vec<u16>)> = (0..n_experts)
-        .map(|_| gen_weights(&mut rng, out_dim as usize, in_dim as usize, gs as usize))
+        .map(|_| gen_weights(&mut rng, out_dim as usize, in_dim as usize, gs as usize, bits as usize))
         .collect();
     let x: Vec<f32> = (0..(n_tokens * in_dim) as usize)
         .map(|_| rng.unit())
@@ -201,6 +217,7 @@ fn run_gather_case_gs(
         in_dim as usize,
         n_tokens as usize,
         gs as usize,
+        bits as usize,
     );
 
     // --- GPU ---
@@ -281,7 +298,7 @@ fn run_gather_case_gs(
             n_tokens,
             stride_w: block_bytes as u64,
             stride_s: (block_bytes / 2) as u64,
-            bits: 4,
+            bits,
         },
     );
     cmd.commit();
@@ -393,4 +410,11 @@ fn gather_gs32_shuffled_ragged_matches_cpu() {
     let mut rng = XorShift::new(0x3213);
     let indices = shuffled_indices(&mut rng, 100, 6);
     run_gather_case_gs(2560, 300, 100, &indices, 0x3213, "q38_shuffled", 32);
+}
+
+#[test]
+fn qwen4_gather_3bit_group64_matches_cpu() {
+    let mut rng = XorShift::new(0x4064);
+    let indices = shuffled_indices(&mut rng, 37, 3);
+    run_gather_case_bits(512, 96, 37, &indices, 0x4064, "qwen4_packed", 64, 3);
 }
