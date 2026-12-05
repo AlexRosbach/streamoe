@@ -5,6 +5,12 @@ Mac app, the OpenAI-compatible adapter and the measurements on the 8 GB
 MacBook Air M2 are on the
 [Mac development branch](https://github.com/AlexRosbach/streamoe/tree/perf/agent-prefill).
 
+On that branch the Mac app and LAN API can select either Qwen3.6 or
+Qwen4-35B-A3B. The native Qwen4 profile streams 3-bit experts from SSD
+and supports structured tool calls. The installation guide includes the
+prompts and measured generation speeds on the 8 GB M2.
+[Native Qwen4 setup and measurements](https://github.com/AlexRosbach/streamoe/blob/perf/agent-prefill/docs/native-qwen4.md)
+
 The current tree combines MIT-licensed components with changes covered by
 PolyForm Noncommercial 1.0.0. Ordinary commercial operation, including
 internal company workflows, requires separate permission for those changes.
