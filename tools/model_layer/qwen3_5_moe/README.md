@@ -14,16 +14,26 @@ This family's layers are the engine's original code path in
 | Expert offsets | `tools/gen_expert_index.py` | `expert_index.json` |
 | Expert repack | `scripts/repack_experts.py` | `root/packed_experts/layer_XX.bin` |
 
+After activating the Python environment, run the command for your model
+from the repository root.
+
+**Qwen3.5-397B-A17B** needs 209 GiB for the download and 208 GiB for the
+converted weights.
+
 ```bash
-# Qwen3.5-397B-A17B: 209 GiB download, 208 GiB converted
 tools/model_layer/qwen3_5_moe/convert.sh mlx-community/Qwen3.5-397B-A17B-4bit \
     "/Volumes/External NVMe M2 PCIe 4.0/models/qwen3-5-397b-a17b"
-
-# Qwen3.6-35B-A3B: 19 GiB download, 19 GiB converted
-tools/model_layer/qwen3_5_moe/convert.sh mlx-community/Qwen3.6-35B-A3B-4bit ~/models/qwen3-6-35b-a3b
 ```
 
-Disk peak is the download plus the converted copy; `mlx-4bit/` can be
-deleted once `root/` and `artifacts/` exist. `--no-download` reuses an
-existing `mlx-4bit/`. The 35B's optional vision and packed 3-bit steps
-are in the top-level README.
+**Qwen3.6-35B-A3B** needs 19 GiB each for the download and converted weights.
+
+```bash
+tools/model_layer/qwen3_5_moe/convert.sh mlx-community/Qwen3.6-35B-A3B-4bit "$HOME/models/qwen3-6-35b-a3b"
+```
+
+Disk usage peaks while both the download and converted weights are present.
+After the desired exports finish, you can delete the downloaded
+`*.safetensors` shards. Keep `mlx-4bit/tokenizer.json` for chat.
+`--no-download` uses an existing complete MLX download.
+The [35B quick start](../../../README.md#try-it-yourself) installs the
+Python dependencies and the Hugging Face CLI in a local virtual environment.
