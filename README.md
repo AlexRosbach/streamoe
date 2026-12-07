@@ -134,35 +134,56 @@ The full table, how each part was tested, and the last test run are in
 
 ## Try it yourself
 
-A local chat page with Qwen3.6-35B-A3B, from a fresh clone. You need:
+A local chat page with Qwen3.6-35B-A3B. You need:
 
 - a Mac with Apple Silicon (16 GB of RAM is plenty; the model runs in
   3–6 GiB);
-- about 40 GiB of free disk (the download plus the converted copy;
-  the download can be deleted afterwards);
-- [Rust](https://rustup.rs) 1.89 or newer, Python 3 with NumPy, and
-  the Hugging Face CLI (`hf`).
+- about 40 GiB of free disk for the download and converted weights;
+- [Rust](https://rustup.rs) 1.89 or newer, Git, and Python 3.9 or newer
+  with `venv`.
+
+**Download and prepare the model.** Paste the whole block into Terminal from
+any directory. It uses `~/streamoe-lab` for this fork, so an existing
+directory named `streamoe` can stay where it is. Rerunning the block reuses
+the checkout and resumes the Hugging Face download. NumPy and the `hf` CLI
+are installed in the checkout's virtual environment.
 
 ```bash
-git clone https://github.com/transybao1393/streamoe && cd streamoe
-pip3 install numpy "huggingface_hub[cli]"
-scripts/check_test_host.sh               # CPU, RAM, free memory, disk
-
-# 1. Download (19 GiB) and convert (~20 s, under 0.3 GiB of RAM)
-M=~/models/qwen3-6-35b-a3b
-hf download mlx-community/Qwen3.6-35B-A3B-4bit --local-dir $M/mlx-4bit
-python3 -I scripts/extract_weights.py --model $M/mlx-4bit --output $M/artifacts
-python3 -I scripts/export_vocab.py $M/mlx-4bit/tokenizer.json $M/artifacts/vocab.bin
-python3 -I tools/gen_expert_index.py --mlx-path $M/mlx-4bit --out $M/expert_index.json
-python3 -I scripts/repack_experts.py --index $M/expert_index.json --output-dir $M/root/packed_experts
-python3 -I tools/export_vision.py --model $M/mlx-4bit --out $M/artifacts   # optional: images
-
-# 2. Chat under a 4 GiB memory cap
-cd tools/chat && cargo run --release -- --model $M --cap-gib 4 --n-ctx 8192
-# open http://127.0.0.1:8077
+(
+  set -e
+  repo="$HOME/streamoe-lab"
+  if [ ! -e "$repo/.git" ]; then
+    git clone https://github.com/AlexRosbach/streamoe.git "$repo"
+  fi
+  cd "$repo"
+  case "$(git remote get-url origin)" in
+    https://github.com/AlexRosbach/streamoe|https://github.com/AlexRosbach/streamoe.git|git@github.com:AlexRosbach/streamoe.git) ;;
+    *) echo "Choose a directory for the AlexRosbach/streamoe checkout. See the note below." >&2; exit 1 ;;
+  esac
+  cargo --version
+  [ -x .venv/bin/python ] || python3 -m venv .venv
+  export PATH="$PWD/.venv/bin:$PATH"
+  .venv/bin/python -m pip install numpy "huggingface_hub>=1"
+  tools/model_layer/qwen3_5_moe/convert.sh mlx-community/Qwen3.6-35B-A3B-4bit "$HOME/models/qwen3-6-35b-a3b"
+)
 ```
 
-Pick a cap below the free memory `check_test_host.sh` reports, with
+If you already cloned this fork elsewhere, set `repo` to that checkout
+and use its path in the commands below. If `~/streamoe-lab` already holds
+another project, choose a new directory. A failed step stops the setup
+block. Python package installation requires no `sudo` or shell profile edits.
+
+**Start the chat.** Once conversion finishes, use this command for the first
+start and subsequent launches. Open <http://127.0.0.1:8077> when the server
+prints its ready message. Press Control-C in Terminal to stop it.
+
+```bash
+cargo run --release --manifest-path "$HOME/streamoe-lab/tools/chat/Cargo.toml" -- --model "$HOME/models/qwen3-6-35b-a3b" --cap-gib 4 --n-ctx 8192
+```
+
+Run `"$HOME/streamoe-lab/scripts/check_test_host.sh"` for a host report.
+Exit status 2 means only the unit/kernel test tier is available.
+Pick a cap below the free memory it reports, with
 about 1.5 GiB to spare: 3 GiB works, and every extra GiB goes to the
 hot tier and speed (8–14 tok/s from 3 to 6 GiB on an M3 Pro). The page
 shows tok/s, disk reads per token, CPU and memory against the cap after
@@ -336,37 +357,44 @@ tok/s per prompt (Photosynthesis / JavaScript / Hiking):
 
 | Resource | Cost |
 | --- | --- |
-| Disk | ~38 GiB: the 19 GiB download plus 19 GiB converted (the download can be deleted afterwards); packed 3-bit experts add 13.1 GiB |
+| Disk | ~38 GiB during conversion (19 GiB download plus 19 GiB converted). After all desired exports, the downloaded `*.safetensors` shards can be deleted. Keep `mlx-4bit/tokenizer.json` for chat. Packed 3-bit experts add 13.1 GiB. |
 | RAM | Whatever you cap it at, from ~3 GiB up |
 | Page cache | None from expert reads (`F_NOCACHE`) |
 | CPU | ~0.6 cores while decoding; the GPU does the rest |
 
 #### Setup
 
+Use [Try it yourself](#try-it-yourself) to download and convert the 4-bit
+model. For image input, run this once before starting (or restarting) chat:
+
 ```bash
-scripts/check_test_host.sh               # CPU, RAM, headroom, disk
-
-M=~/models/qwen3-6-35b-a3b
-hf download mlx-community/Qwen3.6-35B-A3B-4bit --local-dir $M/mlx-4bit
-
-python3 -I scripts/extract_weights.py --model $M/mlx-4bit --output $M/artifacts
-python3 -I scripts/export_vocab.py $M/mlx-4bit/tokenizer.json $M/artifacts/vocab.bin
-python3 -I tools/gen_expert_index.py --mlx-path $M/mlx-4bit --out $M/expert_index.json
-python3 -I scripts/repack_experts.py --index $M/expert_index.json --output-dir $M/root/packed_experts
-python3 -I tools/export_vision.py --model $M/mlx-4bit --out $M/artifacts   # optional: images
-# optional: packed 3-bit experts (13.1 GiB more disk; 11–14% faster, slightly lower quality)
-python3 -I tools/requant_experts.py $M/root --out 3=$M/root-3bit-nibble
-python3 -I tools/pack_experts.py $M/root-3bit-nibble $M/root-3bit && rm -r $M/root-3bit-nibble
+M="$HOME/models/qwen3-6-35b-a3b"
+"$HOME/streamoe-lab/.venv/bin/python" -I "$HOME/streamoe-lab/tools/export_vision.py" --model "$M/mlx-4bit" --out "$M/artifacts"
 ```
 
-Conversion needs Python with NumPy, peaks under 0.3 GiB of RAM and
-takes about 20 s once downloaded.
+For optional packed 3-bit experts (13.1 GiB final size, plus a temporary
+copy during conversion), run:
+
+```bash
+(
+  set -e
+  cd "$HOME/streamoe-lab"
+  M="$HOME/models/qwen3-6-35b-a3b"
+  .venv/bin/python -I tools/requant_experts.py "$M/root" --out "3=$M/root-3bit-nibble"
+  .venv/bin/python -I tools/pack_experts.py "$M/root-3bit-nibble" "$M/root-3bit"
+)
+```
+
+After packing succeeds, you can delete the intermediate `root-3bit-nibble`
+directory. The initial 4-bit conversion peaks under 0.3 GiB of RAM and
+takes about 20 s on the benchmark machine once downloaded.
 
 Then open it under a cap — `OpenConfig { mem_cap: Some(4 << 30),
 n_ctx: 4096, max_checkpoints: 0, .. }` — or point the tests at it:
 
 ```bash
-export STREAMMOE_SMOKE_ARTIFACTS=$M/artifacts STREAMMOE_SMOKE_ROOT=$M/root STREAMMOE_SMOKE_MLX=$M/mlx-4bit
+M="$HOME/models/qwen3-6-35b-a3b"
+export STREAMMOE_SMOKE_ARTIFACTS="$M/artifacts" STREAMMOE_SMOKE_ROOT="$M/root" STREAMMOE_SMOKE_MLX="$M/mlx-4bit"
 ```
 
 `tests/mrope.rs` (multimodal positions) runs the model under a 3 GiB
@@ -381,10 +409,7 @@ host qualifies. On a smaller host, run the model only under a cap.
 
 #### Chat page
 
-```bash
-cd tools/chat && cargo run --release -- --cap-gib 4 --n-ctx 8192
-# open http://127.0.0.1:8077
-```
+Use the [chat launch command](#try-it-yourself) after preparing the model.
 
 A local page (127.0.0.1 only) with images, a 4-bit / packed 3-bit
 switch, and live CPU and memory against the cap:

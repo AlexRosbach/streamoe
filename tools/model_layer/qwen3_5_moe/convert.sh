@@ -6,7 +6,7 @@
 #   tools/model_layer/qwen3_5_moe/convert.sh <hf-repo> <model-dir> [--no-download]
 #
 # <model-dir> ends up with mlx-4bit/, artifacts/, expert_index.json and
-# root/packed_experts/. mlx-4bit/ can be deleted afterwards.
+# root/packed_experts/. After all exports, keep mlx-4bit/tokenizer.json for chat.
 set -euo pipefail
 [[ $# -ge 2 ]] || { sed -n 2,9p $0; exit 2; }
 REPO=$1 M=$2
